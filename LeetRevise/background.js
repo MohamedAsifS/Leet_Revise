@@ -1,12 +1,5 @@
-
-
-
-
-
-
-
-
 // background.js
+const API_BASE_URL = "http://localhost:8000";
 let lastestData = false;
 
 
@@ -16,7 +9,7 @@ function decodeJwt(token) {
   const jsonPayload = decodeURIComponent(
     atob(base64)
       .split('')
-      .map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+      .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
       .join('')
   );
   return JSON.parse(jsonPayload);
@@ -24,147 +17,134 @@ function decodeJwt(token) {
 
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  console.log(request.type)
-  if (request.type === "submit" ) {
-        lastestData=true
-       
-    
-    console.log("Data stored in background: ", request.type);
-  }
-  if ( request.type === "GET_LATEST_DATA") {
-    console.log("Lastest data stored in background for user: ", lastestData)
+  if (request.type === "GET_LATEST_DATA") {
     async function control() {
-      const leetCookie = await getcookies().catch((err) => console.log(err));
-      const csrf = await getCsrf().catch((err) => console.log(err));
-      console.log("Cookies and CSRF fetched:", leetCookie, csrf,lastestData);
-     
-      try{
-      let data = await sendData(leetCookie,csrf,lastestData,"profile") 
-      console.log(data)
-      sendResponse(data);}
-      catch(err){
-        console.log(err)
+      try {
+        const leetCookie = await getcookies();
+        const csrf = await getCsrf();
+        const data = await sendData(leetCookie, csrf, lastestData, "profile");
+        sendResponse(data);
+      } catch (err) {
+        console.log(err);
+        sendResponse({ status: false, error: err?.message || "Failed to load profile" });
       }
-    
-     
     }
     control();
- 
+    return true;
   }
-  if(request.type === "submit"){
+
+  if (request.type === "submit") {
+    lastestData = true;
     async function control() {
-      console.log("User is Submiited")
-      const leetCookie = await getcookies().catch((err) => console.log(err));
-      const csrf = await getCsrf().catch((err) => console.log(err));
-      console.log("Cookies and CSRF fetched:", leetCookie, csrf,lastestData);
-      let value = await get_path()
-      console.log(value,"path")
-      let check=tokenValidator().then((e)=>console.log(e)).catch((err)=>console.log(err))
-      try{
-       if (check){
-        console.log("its sign in")
-        const {access,refresh}= await getToken()
-        let data = await sendData(leetCookie,csrf,lastestData,"datas",value,access) 
-        console.log(data)}
+      try {
+        const isAuthenticated = await tokenValidator();
+        if (!isAuthenticated) {
+          sendResponse({ error: "Not signed in. Please reconnect GitHub." });
+          return;
+        }
 
-  }catch(err){
-    console.log(err)
-  }}
-  control()
-}
+        const leetCookie = await getcookies();
+        const csrf = await getCsrf();
+        const repoPath = await get_path();
+        if (!repoPath) {
+          sendResponse({ error: "No GitHub repository selected." });
+          return;
+        }
 
+        const { access } = await getToken();
+        const data = await sendData(
+          leetCookie,
+          csrf,
+          lastestData,
+          "datas",
+          repoPath,
+          access
+        );
+        sendResponse(data);
+      } catch (err) {
+        console.log(err);
+        sendResponse({ error: err?.message || "Failed to sync submission." });
+      }
+    }
+    control();
+    return true;
+  }
 
   if (request.type === "Need_Token") {
     async function control() {
-      await initialTrigger().catch((err)=>console.log(err))
-   
-      const result = await tokenValidator().catch((err)=>console.log(err))
-      console.log(result)
-  
-      
-    
-        sendResponse({data:result});
-
-      
-      
-      console.log("data is sent");
+      try {
+        await initialTrigger();
+        const result = await tokenValidator();
+        sendResponse({ data: result });
+      } catch (err) {
+        console.log(err);
+        sendResponse({ data: false });
+      }
     }
     control();
+    return true;
   }
-
-  
 
   if (request.type === "ToCheck") {
     async function control() {
-      const result = await tokenValidator().catch((err)=>console.log(err));
-      if (result){
-      
-        chrome.storage.local.get(['access'],(token)=>{
-         if(token){
-          console.log(token.access)
-          let values={
-            access:token.access,
-            status:true
-          }
-          console.log(values,values.status)
-          sendResponse(values);
-         }
-         else{
-          console.log("token is invalid")
-         }
-
-             
-        })
-        
-         
+      try {
+        const result = await tokenValidator();
+        if (!result) {
+          sendResponse(null);
+          return;
         }
-      
-      console.log("Token check sent");
+        const { access } = await getToken();
+        if (access) {
+          sendResponse({ access, status: true });
+        } else {
+          sendResponse(null);
+        }
+      } catch (err) {
+        console.log(err);
+        sendResponse(null);
+      }
     }
     control();
+    return true;
   }
 
-
-
-
-  
-
-  return true; //  lets chrome know the response will be async
+  return false;
 });
-
 
 
 async function initialTrigger() {
   return new Promise((resolve, reject) => {
     chrome.identity.launchWebAuthFlow(
       {
-        url:"https://leetcoderevisebackend-production.up.railway.app/accounts/github/login/",
-        interactive: true
+        url: `${API_BASE_URL}/accounts/github/login/`,
+        interactive: true,
       },
       (url) => {
-        if (chrome.runtime.lastError) {
-          reject(chrome.runtime.lastError);
+        if (chrome.runtime.lastError || !url) {
+          reject(chrome.runtime.lastError || new Error("OAuth flow cancelled"));
           return;
         }
 
         try {
-          const change = new URL(url);
-          const accessValue = change.searchParams.get("access");
-          const refreshValue = change.searchParams.get("refresh");
-          console.log('I"m on initial get the token call back')
-          console.log(accessValue, refreshValue);
+          const parsedUrl = new URL(url);
+          const errorParam = parsedUrl.searchParams.get("error");
+          if (errorParam) {
+            reject(new Error(`OAuth failed: ${errorParam}`));
+            return;
+          }
+
+          const accessValue = parsedUrl.searchParams.get("access");
+          const refreshValue = parsedUrl.searchParams.get("refresh");
+          if (!accessValue || !refreshValue) {
+            reject(new Error("Missing access or refresh token in callback"));
+            return;
+          }
 
           chrome.storage.local
             .set({ access: accessValue, refresh: refreshValue })
-            .then(() => {
-              console.log("Values stored in storage");
-              resolve({ access: accessValue, refresh: refreshValue });
-            })
-            .catch((err) => {
-              reject(err);
-            });
+            .then(() => resolve({ access: accessValue, refresh: refreshValue }))
+            .catch((err) => reject(err));
         } catch (err) {
-          console.log("Failed to callback")
           reject(err);
         }
       }
@@ -172,134 +152,132 @@ async function initialTrigger() {
   });
 }
 
-async function getToken(){
+
+async function getToken() {
   return new Promise((resolve) => {
-  
-    chrome.storage.local.get(['access','refresh'],(result)=>{
-       resolve({
-         access: result.access,
-         refresh: result.refresh
-       })
-    })
-})
+    chrome.storage.local.get(["access", "refresh"], (result) => {
+      resolve({
+        access: result.access,
+        refresh: result.refresh,
+      });
+    });
+  });
 }
+
+
 async function refreshToken(refresh) {
+  try {
+    const response = await fetch(`${API_BASE_URL}/verify/`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ refresh }),
+    });
+    if (!response.ok) {
+      return false;
+    }
 
-  return new Promise((resolve, reject) => {
-    console.log(refresh)
-  fetch("https://leetcoderevisebackend-production.up.railway.app/verify/",{
-    method: 'POST',
-    headers: {
-    'Content-Type': 'application/json',
-  },
-  
-    body:  JSON.stringify({ refresh:refresh })
-  }).then(response => response.json()).then(result=>{
-    console.log(result)
-    chrome.storage.local
-      .set({ access: result.access, refresh: result.refresh })
-      .then(() => {
-        console.log("refreshed and  stored in storage");
-        resolve(true);
+    const result = await response.json();
+    if (!result.access || !result.refresh) {
+      return false;
+    }
 
-      }).catch((err)=>console.log(err))}
-  ).catch(err=>
-    {console.log("error In refreshing the token",err)
-      reject(false);})
-  
-
-
-
-})}
-
-
+    await chrome.storage.local.set({
+      access: result.access,
+      refresh: result.refresh,
+    });
+    return true;
+  } catch (err) {
+    console.log("Error refreshing token:", err);
+    return false;
+  }
+}
 
 
 async function tokenValidator() {
-  const {access,refresh}= await getToken()
-  console.log(access,refresh,"token is in token validator")
-  if(access && refresh){
-    const decode = decodeJwt(access)
-    const exp=decode.exp 
-    const now=Date.now()/1000 
-    const  date = new Date()
-    console.log(exp ,now,"Expiration",date)
-    if (exp < now){
-      console.log("token expired waiting to get refesh or not",exp,now)
-      return await refreshToken(refresh)
-    }else{
-      console.log("token is valid without refreshed")
-      return true
-    }
-  }
-  else{
-    console.log("access or refresh token not found")
-    return false
+  const { access, refresh } = await getToken();
+  if (!access || !refresh) {
+    return false;
   }
 
+  try {
+    const decoded = decodeJwt(access);
+    const now = Date.now() / 1000;
+    if (decoded.exp < now) {
+      return await refreshToken(refresh);
+    }
+    return true;
+  } catch (err) {
+    console.log("Invalid access token:", err);
+    return false;
+  }
 }
 
-
-  
 
 async function getcookies() {
   return new Promise((resolve, reject) => {
-    chrome.cookies.get({ url: "https://leetcode.com", name: "LEETCODE_SESSION" }, (cookie) => {
-      if (cookie) {
-        console.log("Got LEETCODE_SESSION cookie:", cookie.value);
-        resolve(cookie.value);
-      } else {
-        console.log("LEETCODE_SESSION cookie not found");
-        reject(null);
+    chrome.cookies.get(
+      { url: "https://leetcode.com", name: "LEETCODE_SESSION" },
+      (cookie) => {
+        if (cookie) {
+          resolve(cookie.value);
+        } else {
+          reject(new Error("LEETCODE_SESSION cookie not found"));
+        }
       }
-    });
+    );
   });
 }
+
 
 async function getCsrf() {
   return new Promise((resolve, reject) => {
-    chrome.cookies.get({ url: "https://leetcode.com", name: "csrftoken" }, (cookie) => {
-      if (cookie) {
-        console.log("Got CSRF token:", cookie.value);
-        resolve(cookie.value);
-      } else {
-        console.log("CSRF token not found");
-        reject(null);
+    chrome.cookies.get(
+      { url: "https://leetcode.com", name: "csrftoken" },
+      (cookie) => {
+        if (cookie) {
+          resolve(cookie.value);
+        } else {
+          reject(new Error("csrftoken cookie not found"));
+        }
       }
-    });
+    );
   });
 }
 
-function sendData(cookie,csrf,status,path,repo_path=null,access=null){
-  return new Promise(function(resolve){
 
-  fetch(`https://leetcoderevisebackend-production.up.railway.app/${path}`,{
-    method:"POST",
-    headers:{
-     'Content-Type': 'application/json',
-    'Authorization': `Bearer ${access}` 
-    },
-    body:JSON.stringify({status_code:status,cookies:cookie,csrf_token:csrf,repo_path:repo_path})
-}).then((response)=>{
- return  response.json()
+async function sendData(cookie, csrf, status, path, repo_path = null, access = null) {
+  const headers = {
+    "Content-Type": "application/json",
+  };
+  if (access) {
+    headers.Authorization = `Bearer ${access}`;
+  }
 
-}).then((data)=>{
-  console.log(data)
-  resolve(data)
-}).catch((err)=>{
-  console.log(err)
-})
-  })
+  const response = await fetch(`${API_BASE_URL}/${path}`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      status_code: status,
+      cookies: cookie,
+      csrf_token: csrf,
+      repo_path,
+    }),
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.detail || data.message || `HTTP ${response.status}`);
+  }
+  return data;
 }
 
 
-async function get_path(){
-  return new Promise((resolve)=>{
-   chrome.storage.local.get(['repo'],(value)=>{
-    console.log(value)
-    resolve(value.repo)
-
-   })
-   
- 
-})}
+async function get_path() {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(["repo"], (value) => {
+      resolve(value.repo);
+    });
+  });
+}
