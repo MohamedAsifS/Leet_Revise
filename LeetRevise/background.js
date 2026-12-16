@@ -107,6 +107,17 @@ async function markSubmissionSeen(submissionId) {
 
 
 /**
+ * Persist sanitized display metadata for the most recent submission sync attempt.
+ *
+ * @param {Record<string, unknown>} record - Display-only submission metadata (no tokens/code).
+ * @returns {Promise<void>}
+ */
+async function saveLastSubmissionRecord(record) {
+  await chrome.storage.local.set({ lastSubmission: record });
+}
+
+
+/**
  * Forward an intercepted Accepted submission payload to the FastAPI backend for GitHub sync.
  *
  * @param {Record<string, unknown>} submissionPayload - Accepted submission fields from interceptor.js.
@@ -128,6 +139,7 @@ async function handleAcceptedSubmission(submissionPayload) {
   // Step 3: Track in-flight ID and always clear it in finally, even on transient errors.
   // Why: Prevents stuck in-memory locks when backend or network failures occur.
   inFlightSubmissionIds.add(submissionId);
+  let selectedRepoPath = "";
   try {
     // Step 4: Verify extension auth tokens and read selected target GitHub repository.
     const isAuthenticated = await tokenValidator();
@@ -139,6 +151,7 @@ async function handleAcceptedSubmission(submissionPayload) {
     if (!repoPath) {
       throw new Error("No GitHub repository selected");
     }
+    selectedRepoPath = repoPath;
 
     const { access } = await getToken();
     const requestBody = {
@@ -151,9 +164,25 @@ async function handleAcceptedSubmission(submissionPayload) {
     // Why: Backend handles Postgres idempotency and authenticated GitHub Contents API upload.
     const result = await sendJson("datas", requestBody, access);
 
-    // Step 6: Mark submission seen ONLY after backend confirms terminal uploaded/duplicate state.
+    // Step 6: Mark submission seen and persist display summary ONLY after HTTP 200 confirmation.
     if (result?.status === "uploaded" || result?.status === "duplicate") {
       await markSubmissionSeen(submissionId);
+      await saveLastSubmissionRecord({
+        submission_id: submissionId,
+        question_frontend_id: String(submissionPayload?.question_frontend_id || ""),
+        title: String(submissionPayload?.title || ""),
+        lang: String(submissionPayload?.lang || ""),
+        runtime_display: String(submissionPayload?.runtime_display || "N/A"),
+        memory_display: String(submissionPayload?.memory_display || "N/A"),
+        runtime_percentile:
+          typeof submissionPayload?.runtime_percentile === "number"
+            ? submissionPayload.runtime_percentile
+            : null,
+        repo_path: repoPath,
+        status: String(result.status),
+        error: null,
+        synced_at: new Date().toISOString(),
+      });
     }
 
     console.log(
@@ -165,6 +194,22 @@ async function handleAcceptedSubmission(submissionPayload) {
       })
     );
     return result;
+  } catch (err) {
+    // Step 7: Surface failed sync attempt in local popup state without storing secrets/code.
+    await saveLastSubmissionRecord({
+      submission_id: submissionId,
+      question_frontend_id: String(submissionPayload?.question_frontend_id || ""),
+      title: String(submissionPayload?.title || ""),
+      lang: String(submissionPayload?.lang || ""),
+      runtime_display: String(submissionPayload?.runtime_display || "N/A"),
+      memory_display: String(submissionPayload?.memory_display || "N/A"),
+      runtime_percentile: null,
+      repo_path: selectedRepoPath,
+      status: "failed",
+      error: String(err?.message || "Sync failed"),
+      synced_at: new Date().toISOString(),
+    }).catch(() => {});
+    throw err;
   } finally {
     inFlightSubmissionIds.delete(submissionId);
   }
@@ -238,6 +283,24 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       } catch (err) {
         console.log("LeetRevise token check error:", err?.message || "Check failed");
         sendResponse(null);
+      }
+    }
+    control();
+    return true;
+  }
+
+  if (request.type === "SIGN_OUT") {
+    async function control() {
+      try {
+        if (chrome.storage?.local?.remove) {
+          await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
+        }
+        if (chrome.storage?.session?.remove) {
+          await chrome.storage.session.remove(["seenSubmissionIds"]);
+        }
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Failed to sign out" });
       }
     }
     control();
@@ -331,12 +394,48 @@ async function refreshToken(refresh) {
       body: JSON.stringify({ refresh }),
     });
     if (!response.ok) {
-      return false;
+      if (request.type === "SIGN_OUT") {
+    async function control() {
+      try {
+        if (chrome.storage?.local?.remove) {
+          await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
+        }
+        if (chrome.storage?.session?.remove) {
+          await chrome.storage.session.remove(["seenSubmissionIds"]);
+        }
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Failed to sign out" });
+      }
+    }
+    control();
+    return true;
+  }
+
+  return false;
     }
 
     const result = await response.json();
     if (!result.access || !result.refresh) {
-      return false;
+      if (request.type === "SIGN_OUT") {
+    async function control() {
+      try {
+        if (chrome.storage?.local?.remove) {
+          await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
+        }
+        if (chrome.storage?.session?.remove) {
+          await chrome.storage.session.remove(["seenSubmissionIds"]);
+        }
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Failed to sign out" });
+      }
+    }
+    control();
+    return true;
+  }
+
+  return false;
     }
 
     // Step 2: Persist the newly rotated access and refresh tokens.
@@ -347,7 +446,25 @@ async function refreshToken(refresh) {
     return true;
   } catch (err) {
     console.log("Error refreshing token:", err?.message || "Network error");
-    return false;
+    if (request.type === "SIGN_OUT") {
+    async function control() {
+      try {
+        if (chrome.storage?.local?.remove) {
+          await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
+        }
+        if (chrome.storage?.session?.remove) {
+          await chrome.storage.session.remove(["seenSubmissionIds"]);
+        }
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Failed to sign out" });
+      }
+    }
+    control();
+    return true;
+  }
+
+  return false;
   }
 }
 
@@ -361,7 +478,25 @@ async function tokenValidator() {
   // Step 1: Load access and refresh tokens from storage.
   const { access, refresh } = await getToken();
   if (!access || !refresh) {
-    return false;
+    if (request.type === "SIGN_OUT") {
+    async function control() {
+      try {
+        if (chrome.storage?.local?.remove) {
+          await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
+        }
+        if (chrome.storage?.session?.remove) {
+          await chrome.storage.session.remove(["seenSubmissionIds"]);
+        }
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Failed to sign out" });
+      }
+    }
+    control();
+    return true;
+  }
+
+  return false;
   }
 
   // Step 2: Decode JWT expiration and rotate via refreshToken() if expired.
@@ -374,7 +509,25 @@ async function tokenValidator() {
     return true;
   } catch (err) {
     console.log("Invalid access token:", err?.message || "Decode error");
-    return false;
+    if (request.type === "SIGN_OUT") {
+    async function control() {
+      try {
+        if (chrome.storage?.local?.remove) {
+          await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
+        }
+        if (chrome.storage?.session?.remove) {
+          await chrome.storage.session.remove(["seenSubmissionIds"]);
+        }
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Failed to sign out" });
+      }
+    }
+    control();
+    return true;
+  }
+
+  return false;
   }
 }
 

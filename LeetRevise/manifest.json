@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LeetRevise",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "icons": {
     "16": "final_16.png",
     "48": "final_48.png",

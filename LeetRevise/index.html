@@ -2,29 +2,205 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Vite + React</title>
-    <link
-  rel="stylesheet"
-  href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&display=swap"
-/>
-    <script type="module" crossorigin src="/assets/index-DGXFpLEo.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-BV4UwSpq.css">
+    <link rel="icon" type="image/png" href="./final_48.png" />
+    <title>LeetRevise</title>
+    <link rel="stylesheet" href="./popup.css" />
   </head>
   <body>
-    <div id="root"></div>
+    <div class="ambient-bg" aria-hidden="true">
+      <div class="glow glow-top"></div>
+      <div class="glow glow-bottom"></div>
+    </div>
+
+    <div class="app-shell">
+      <header class="top-bar card-3d-flat">
+        <div class="brand">
+          <div class="brand-badge">
+            <img src="./assets/final-removebg-preview-B6Elzcpc.png" alt="LeetRevise" />
+          </div>
+          <div class="brand-copy">
+            <div class="brand-title-row">
+              <span class="brand-name">LeetRevise</span>
+              <span class="version-pill" id="version-badge">v1.2.0</span>
+              <span class="env-pill hidden" id="env-badge">DEV</span>
+            </div>
+            <span class="brand-sub">LeetCode to GitHub Auto-Sync</span>
+          </div>
+        </div>
+        <button
+          id="sign-out-btn"
+          class="btn-icon-3d hidden"
+          type="button"
+          title="Sign out"
+          aria-label="Sign out"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+            <polyline points="16 17 21 12 16 7" />
+            <line x1="21" y1="12" x2="9" y2="12" />
+          </svg>
+        </button>
+      </header>
+
+      <!-- Starting Screen (Signed-out): Preserves the exact animated Cat character on a 3D stage -->
+      <main id="view-auth" class="view hidden">
+        <section class="auth-hero card-3d">
+          <div class="stage-3d" id="cat-stage">
+            <div class="stage-halo"></div>
+            <div id="cat-lottie" class="lottie-box" aria-label="LeetRevise Octocat mascot"></div>
+            <div class="stage-floor"></div>
+          </div>
+          <h1 class="auth-title">Push Accepted Solutions Automatically</h1>
+          <p class="auth-desc">
+            Connect GitHub once. Every accepted LeetCode submit syncs your code and problem notes cleanly.
+          </p>
+          <button id="sign-in-btn" class="btn-3d btn-primary" type="button">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+              <path d="M12 1.27a11 11 0 00-3.48 21.46c.55.09.73-.28.73-.55v-1.84c-3.03.64-3.67-1.46-3.67-1.46-.55-1.29-1.28-1.65-1.28-1.65-.92-.65.1-.65.1-.65 1.1 0 1.73 1.1 1.73 1.1.92 1.65 2.57 1.2 3.21.92a2 2 0 01.64-1.47c-2.47-.27-5.04-1.19-5.04-5.5 0-1.1.46-2.1 1.2-2.84a3.76 3.76 0 010-2.93s.91-.28 3.11 1.1c1.8-.49 3.7-.49 5.5 0 2.1-1.38 3.02-1.1 3.02-1.1a3.76 3.76 0 010 2.93c.83.74 1.2 1.74 1.2 2.94 0 4.21-2.57 5.13-5.04 5.4.45.37.82.92.82 2.02v3.03c0 .27.1.64.73.55A11 11 0 0012 1.27z" />
+            </svg>
+            <span id="sign-in-label">Sign In with GitHub</span>
+          </button>
+          <p id="auth-error" class="status-banner status-error hidden"></p>
+          <div class="auth-meta">
+            <span class="meta-chip">Encrypted OAuth</span>
+            <span class="meta-chip">MV3 Auto-Capture</span>
+          </div>
+        </section>
+      </main>
+
+      <!-- Authenticated Dashboard -->
+      <main id="view-dashboard" class="view hidden">
+        <!-- Profile & LeetCode Stats Card -->
+        <section class="card-3d profile-card">
+          <div id="profile-loading" class="profile-loading">
+            <div id="plane-lottie" class="plane-box" aria-hidden="true"></div>
+            <span class="muted-label">Loading LeetCode profile...</span>
+          </div>
+
+          <div id="profile-error" class="profile-empty hidden">
+            <div class="profile-empty-copy">
+              <strong>LeetCode stats unavailable</strong>
+              <span id="profile-error-text" class="muted-label">Sign in on leetcode.com to view stats.</span>
+            </div>
+            <button id="retry-profile-btn" class="btn-3d btn-secondary btn-sm" type="button">
+              Retry
+            </button>
+          </div>
+
+          <div id="profile-content" class="hidden">
+            <div class="profile-head">
+              <div class="avatar-ring">
+                <img id="profile-avatar" alt="LeetCode avatar" />
+              </div>
+              <div class="profile-info">
+                <div class="profile-name-row">
+                  <span id="profile-username" class="profile-name"></span>
+                  <span id="profile-rank" class="rank-chip"></span>
+                </div>
+                <span id="profile-country" class="muted-label"></span>
+              </div>
+            </div>
+            <div class="stats-grid">
+              <div class="stat-tile tile-easy">
+                <span class="stat-label">Easy</span>
+                <span id="stat-easy" class="stat-value">0</span>
+              </div>
+              <div class="stat-tile tile-medium">
+                <span class="stat-label">Medium</span>
+                <span id="stat-medium" class="stat-value">0</span>
+              </div>
+              <div class="stat-tile tile-hard">
+                <span class="stat-label">Hard</span>
+                <span id="stat-hard" class="stat-value">0</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Target Repository Selector Card (Cloud-Synced) -->
+        <section class="card-3d repo-card">
+          <div class="section-head">
+            <span class="section-title">Target Repository</span>
+            <span id="repo-status-pill" class="pill pill-neutral">Loading...</span>
+          </div>
+          <div class="repo-control-row">
+            <div class="select-wrap-3d">
+              <select id="repo-select" aria-label="Select GitHub repository" disabled>
+                <option value="">Fetching repositories...</option>
+              </select>
+            </div>
+            <a
+              id="open-repo-link"
+              class="btn-icon-3d disabled"
+              href="#"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Open repository on GitHub"
+              aria-label="Open repository on GitHub"
+            >
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" y1="14" x2="21" y2="3" />
+              </svg>
+            </a>
+          </div>
+          <p id="repo-hint" class="repo-hint"></p>
+        </section>
+
+        <!-- Last Submission Spotlight Card -->
+        <section class="card-3d spotlight-card">
+          <div class="section-head">
+            <span class="section-title">Last Submission</span>
+            <span id="latest-status-pill" class="pill pill-neutral">Checking...</span>
+          </div>
+          <div id="latest-empty" class="empty-note hidden">
+            No synced submissions yet. Submit an <strong>Accepted</strong> problem on LeetCode to see it here.
+          </div>
+          <div id="latest-content" class="hidden">
+            <div class="latest-top">
+              <a
+                id="latest-title-link"
+                class="latest-title"
+                href="#"
+                target="_blank"
+                rel="noopener noreferrer"
+              ></a>
+              <span id="latest-time" class="time-label"></span>
+            </div>
+            <div id="latest-metrics" class="metric-row"></div>
+            <div class="latest-footer">
+              <span id="latest-repo" class="repo-chip"></span>
+              <a
+                id="latest-code-link"
+                class="link-accent"
+                href="#"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                View Submission
+              </a>
+            </div>
+            <p id="latest-error-msg" class="status-banner status-error hidden"></p>
+          </div>
+        </section>
+
+        <!-- Sync History Card -->
+        <section class="card-3d history-card">
+          <div class="section-head">
+            <span class="section-title">Sync History</span>
+            <span id="history-count-pill" class="pill pill-neutral">0</span>
+          </div>
+          <div id="history-empty" class="empty-note hidden">
+            Synced submissions will appear here across sessions.
+          </div>
+          <ul id="history-list" class="history-list"></ul>
+        </section>
+      </main>
+    </div>
+
+    <script src="./vendor/lottie.min.js"></script>
+    <script type="module" src="./popup.js"></script>
   </body>
 </html>
-<!-- if (access && refresh){
-  const value=jwtDecode(access)
-  const exp=value.exp
-
-  if (exp < Date.now()/1000){
-     result= await refreshToken(refresh)
-
-  }
-  else{
-    console.log("its true")
-    result=true
-  } -->

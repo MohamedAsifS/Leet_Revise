@@ -6,6 +6,12 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { API_BASE_URL, ENV, resolveApiBaseUrl } from "../LeetRevise/config.js";
+import {
+  chooseInitialRepo,
+  formatRelativeTime,
+  formatSubmissionTitle,
+  mergeSubmissionDisplay,
+} from "../LeetRevise/popup.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_DIR = path.resolve(__dirname, "../LeetRevise");
@@ -152,12 +158,43 @@ function loadBackgroundHarness({ fetchImpl, openTabs = [] }) {
       },
       storage: {
         local: {
-          get: (keys, cb) => cb({ ...localStore }),
-          set: async (obj) => Object.assign(localStore, obj),
+          get: (keys, cb) => {
+            const snapshot = { ...localStore };
+            if (typeof cb === "function") {
+              cb(snapshot);
+              return;
+            }
+            return Promise.resolve(snapshot);
+          },
+          set: (obj, cb) => {
+            Object.assign(localStore, obj);
+            if (typeof cb === "function") {
+              cb();
+              return;
+            }
+            return Promise.resolve();
+          },
+          remove: (keys, cb) => {
+            const list = Array.isArray(keys) ? keys : [keys];
+            for (const k of list) {
+              delete localStore[k];
+            }
+            if (typeof cb === "function") {
+              cb();
+              return;
+            }
+            return Promise.resolve();
+          },
         },
         session: {
           get: async () => ({ ...sessionStore }),
           set: async (obj) => Object.assign(sessionStore, obj),
+          remove: async (keys) => {
+            const list = Array.isArray(keys) ? keys : [keys];
+            for (const k of list) {
+              delete sessionStore[k];
+            }
+          },
         },
       },
       cookies: {
@@ -406,15 +443,42 @@ test("interceptor hooks XMLHttpRequest /check/ PENDING then Accepted cleanly", a
 });
 
 
-test("config.js production target, popup bundle wiring, and onInstalled attach", async () => {
+test("config.js production target, popup UI assets, and onInstalled attach", async () => {
   assert.equal(ENV, "production");
   assert.equal(API_BASE_URL, "https://leetreviseb.mohamedasifs.tech");
   assert.equal(resolveApiBaseUrl("development"), "http://localhost:8000");
   assert.throws(() => resolveApiBaseUrl("staging"));
 
-  const bundleText = fs.readFileSync(path.join(EXT_DIR, "assets/index-DGXFpLEo.js"), "utf8");
-  assert.equal(bundleText.includes("localhost:8000"), false);
-  assert.equal(bundleText.startsWith('import{API_BASE_URL as _lrApiBaseUrl}from"../config.js";'), true);
+  for (const legacyFile of [
+    "axios.min.js",
+    "jwt-decode.min.js",
+    "vite.svg",
+    "assets/index-DGXFpLEo.js",
+    "assets/index-BV4UwSpq.css",
+  ]) {
+    assert.equal(fs.existsSync(path.join(EXT_DIR, legacyFile)), false, `${legacyFile} removed`);
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
+  assert.equal(manifest.version, "1.2.0");
+
+  const htmlText = fs.readFileSync(path.join(EXT_DIR, "index.html"), "utf8");
+  assert.equal(htmlText.includes("<title>LeetRevise</title>"), true);
+  assert.equal(htmlText.includes("./vendor/lottie.min.js"), true);
+  assert.equal(htmlText.includes("./popup.js"), true);
+  assert.equal(htmlText.includes("./popup.css"), true);
+  assert.equal(htmlText.includes("index-DGXFpLEo.js"), false);
+
+  const lottieLib = fs.readFileSync(path.join(EXT_DIR, "vendor/lottie.min.js"), "utf8");
+  assert.equal(lottieLib.includes("eval("), false);
+  assert.equal(lottieLib.includes("new Function("), false);
+
+  const catJson = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "assets/cat-character.json"), "utf8"));
+  const planeJson = JSON.parse(
+    fs.readFileSync(path.join(EXT_DIR, "assets/paperplane-loading.json"), "utf8"),
+  );
+  assert.equal(Array.isArray(catJson.layers) && catJson.layers.length > 0, true);
+  assert.equal(Array.isArray(planeJson.layers) && planeJson.layers.length > 0, true);
 
   const postedUrls = [];
   const harness = loadBackgroundHarness({
@@ -463,13 +527,16 @@ test("background clears inFlight in finally, retries failures, and marks seen on
     },
   });
 
-  // Attempt 1 fails with 502 -> must NOT mark seenSubmissionIds and MUST clear inFlight.
+  // Attempt 1 fails with 502 -> must NOT mark seenSubmissionIds, clears inFlight, records failed lastSubmission.
   const firstRes = await harness.sendRuntimeMessage({
     type: "ACCEPTED_SUBMISSION",
     payload: { submission_id: "2218539676", title: "Two Sum", lang: "python3", code: "x" },
   });
   assert.equal(firstRes.ok, false);
   assert.equal(harness.sessionStore.seenSubmissionIds, undefined);
+  assert.ok(harness.localStore.lastSubmission);
+  assert.equal(harness.localStore.lastSubmission.submission_id, "2218539676");
+  assert.equal("code" in harness.localStore.lastSubmission, false);
 
   // Attempt 2 retries cleanly and marks seenSubmissionIds after 200 confirmation.
   const secondRes = await harness.sendRuntimeMessage({
@@ -480,6 +547,11 @@ test("background clears inFlight in finally, retries failures, and marks seen on
   assert.deepEqual(Array.from(harness.sessionStore.seenSubmissionIds), ["2218539676"]);
   assert.equal(typeof postedPayloads[1].submission_id, "string");
   assert.equal(postedPayloads[1].submission_id, "2218539676");
+  assert.equal(harness.localStore.lastSubmission.submission_id, "2218539676");
+  assert.equal("code" in harness.localStore.lastSubmission, false);
+  const serializedLast = JSON.stringify(harness.localStore.lastSubmission);
+  assert.equal(serializedLast.includes(harness.localStore.access), false);
+  assert.equal(serializedLast.includes("lc-session-secret"), false);
 
   // Attempt 3 is skipped locally without another fetch because seenSubmissionIds contains it.
   const thirdRes = await harness.sendRuntimeMessage({
@@ -494,4 +566,69 @@ test("background clears inFlight in finally, retries failures, and marks seen on
   const joinedLogs = harness.logLines.join("\n");
   assert.equal(joinedLogs.includes(harness.localStore.access), false);
   assert.equal(joinedLogs.includes("lc-session-secret"), false);
+
+  // Ensure SIGN_OUT clears tokens, repo, lastSubmission, and seenSubmissionIds.
+  const signOutRes = await harness.sendRuntimeMessage({ type: "SIGN_OUT" });
+  assert.equal(signOutRes.ok, true);
+  assert.equal(harness.localStore.access, undefined);
+  assert.equal(harness.localStore.refresh, undefined);
+  assert.equal(harness.localStore.repo, undefined);
+  assert.equal(harness.localStore.lastSubmission, undefined);
+  assert.equal(harness.sessionStore.seenSubmissionIds, undefined);
+});
+
+
+test("popup helper functions choose repo, format metadata, and merge history", () => {
+  assert.deepEqual(
+    chooseInitialRepo(["alice/one", "alice/two"], "alice/two", "alice/one"),
+    { repo: "alice/two", source: "backend" },
+  );
+  assert.deepEqual(
+    chooseInitialRepo(["alice/one", "alice/two"], "alice/gone", "alice/one"),
+    { repo: "alice/one", source: "local" },
+  );
+  assert.deepEqual(
+    chooseInitialRepo(["alice/one", "alice/two"], null, null),
+    { repo: "alice/one", source: "auto" },
+  );
+  assert.deepEqual(
+    chooseInitialRepo([], "alice/one", "alice/one"),
+    { repo: "", source: "none" },
+  );
+
+  const baseNow = Date.UTC(2026, 11, 16, 12, 0, 0);
+  assert.equal(formatRelativeTime(new Date(baseNow - 15 * 1000).toISOString(), baseNow), "Just now");
+  assert.equal(formatRelativeTime(new Date(baseNow - 5 * 60 * 1000).toISOString(), baseNow), "5m ago");
+  assert.equal(formatRelativeTime(new Date(baseNow - 2 * 3600 * 1000).toISOString(), baseNow), "2h ago");
+  assert.equal(formatRelativeTime(new Date(baseNow - 3 * 86400 * 1000).toISOString(), baseNow), "3d ago");
+
+  assert.equal(
+    formatSubmissionTitle({ question_frontend_id: "20", title: "Valid Parentheses", submission_id: "9" }),
+    "#20 · Valid Parentheses",
+  );
+  assert.equal(
+    formatSubmissionTitle({ title: "Two Sum", submission_id: "9" }),
+    "Two Sum",
+  );
+  assert.equal(
+    formatSubmissionTitle({ submission_id: "999" }),
+    "Submission #999",
+  );
+
+  const mergedBackend = mergeSubmissionDisplay(
+    [
+      { submission_id: "200", status: "uploaded", updated_at: "2026-12-16T12:00:00Z", title: "Two Sum" },
+      { submission_id: "199", status: "uploaded", updated_at: "2026-12-16T11:00:00Z", title: "3Sum" },
+    ],
+    { submission_id: "199", status: "uploaded", updated_at: "2026-12-16T11:00:00Z", title: "3Sum" },
+  );
+  assert.equal(mergedBackend.latest.submission_id, "200");
+  assert.equal(mergedBackend.history.length, 2);
+
+  const mergedLocalFailure = mergeSubmissionDisplay(
+    [{ submission_id: "200", status: "uploaded", updated_at: "2026-12-16T11:00:00Z", title: "Two Sum" }],
+    { submission_id: "201", status: "failed", updated_at: "2026-12-16T12:05:00Z", title: "Valid Parentheses" },
+  );
+  assert.equal(mergedLocalFailure.latest.submission_id, "201");
+  assert.equal(mergedLocalFailure.latest.status, "failed");
 });
