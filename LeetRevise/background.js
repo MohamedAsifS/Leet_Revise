@@ -1,12 +1,21 @@
 // background.js
 const API_BASE_URL = "http://localhost:8000";
-const SUBMISSION_CHECK_PATTERN = /\/submissions\/detail\/(\d+)\/(?:v2\/)?check\//;
+const SUBMISSION_ID_PATTERN = /^[0-9]+$/;
 const inFlightSubmissionIds = new Set();
 
 
+/**
+ * Decode a JWT payload object without verifying its signature (used to inspect `exp`).
+ *
+ * @param {string} token - JWT access token string.
+ * @returns {Record<string, unknown>} Decoded JSON claims object.
+ */
 function decodeJwt(token) {
+  // Step 1: Extract the Base64URL-encoded payload segment and normalize padding characters.
   const base64Url = token.split(".")[1];
   const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
+
+  // Step 2: Decode UTF-8 JSON claims cleanly for expiration timestamp checks.
   const jsonPayload = decodeURIComponent(
     atob(base64)
       .split("")
@@ -17,34 +26,28 @@ function decodeJwt(token) {
 }
 
 
-chrome.webRequest.onCompleted.addListener(
-  (details) => {
-    if (details.statusCode !== 200) {
-      return;
-    }
-
-    const match = details.url.match(SUBMISSION_CHECK_PATTERN);
-    if (!match) {
-      return;
-    }
-
-    const submissionId = Number(match[1]);
-    if (!Number.isInteger(submissionId) || inFlightSubmissionIds.has(submissionId)) {
-      return;
-    }
-
-    inFlightSubmissionIds.add(submissionId);
-    handleSubmissionCheck(submissionId).catch((err) => {
-      console.log("LeetRevise auto-sync error:", err);
-    });
-  },
-  { urls: ["https://leetcode.com/submissions/detail/*"] }
-);
+/**
+ * Check whether a submission ID has already been confirmed by the backend in this session.
+ *
+ * @param {string} submissionId - Numeric submission ID string.
+ * @returns {Promise<boolean>} True if backend already confirmed upload or duplicate.
+ */
+async function isSubmissionSeen(submissionId) {
+  const stored = await chrome.storage.session.get(["seenSubmissionIds"]);
+  const seenIds = Array.isArray(stored.seenSubmissionIds) ? stored.seenSubmissionIds : [];
+  return seenIds.includes(submissionId);
+}
 
 
-async function handleSubmissionCheck(submissionId) {
-  // Step 1: Deduplicate across repeated /v2/check/ polls and service worker restarts.
-  // Why: LeetCode polls /v2/check/ multiple times per submission; /datas only needs one call.
+/**
+ * Record a backend-confirmed submission ID in session storage to prevent duplicate syncs.
+ *
+ * @param {string} submissionId - Numeric submission ID string.
+ * @returns {Promise<void>}
+ */
+async function markSubmissionSeen(submissionId) {
+  // Step 1: Read existing session list and append only if missing.
+  // Why: Called solely after backend HTTP 200 confirmation so failures remain retryable.
   const stored = await chrome.storage.session.get(["seenSubmissionIds"]);
   const seenIds = Array.isArray(stored.seenSubmissionIds) ? stored.seenSubmissionIds : [];
   if (seenIds.includes(submissionId)) {
@@ -52,47 +55,102 @@ async function handleSubmissionCheck(submissionId) {
   }
   seenIds.push(submissionId);
   await chrome.storage.session.set({ seenSubmissionIds: seenIds.slice(-50) });
-
-  // Step 2: Ensure user is signed in and has a selected target GitHub repository.
-  const isAuthenticated = await tokenValidator();
-  if (!isAuthenticated) {
-    console.log("LeetRevise skipped sync: user is not signed in.");
-    return;
-  }
-
-  const repoPath = await get_path();
-  if (!repoPath) {
-    console.log("LeetRevise skipped sync: no GitHub repository selected.");
-    return;
-  }
-
-  // Step 3: Read LeetCode cookies and push the exact submission ID to FastAPI.
-  const leetCookie = await getcookies();
-  const csrf = await getCsrf();
-  const { access } = await getToken();
-  const result = await sendData(
-    leetCookie,
-    csrf,
-    true,
-    "datas",
-    repoPath,
-    access,
-    submissionId
-  );
-  console.log("LeetRevise sync result:", submissionId, result);
 }
 
 
+/**
+ * Forward an intercepted Accepted submission payload to the FastAPI backend for GitHub sync.
+ *
+ * @param {Record<string, unknown>} submissionPayload - Accepted submission fields from interceptor.js.
+ * @returns {Promise<Record<string, unknown>>} Backend response JSON object.
+ */
+async function handleAcceptedSubmission(submissionPayload) {
+  // Step 1: Validate the submission ID as a non-empty digit string without numeric coercion.
+  // Why: Preserves 64-bit submission IDs (> INT32_MAX) cleanly and rejects malformed payloads.
+  const submissionId = String(submissionPayload?.submission_id || "");
+  if (!SUBMISSION_ID_PATTERN.test(submissionId)) {
+    throw new Error("Invalid submission_id in intercepted payload");
+  }
+
+  // Step 2: Skip if already confirmed in session storage or currently in flight.
+  if (inFlightSubmissionIds.has(submissionId) || (await isSubmissionSeen(submissionId))) {
+    return { status: "duplicate", submission_id: submissionId, message: "Already processed" };
+  }
+
+  // Step 3: Track in-flight ID and always clear it in finally, even on transient errors.
+  // Why: Prevents stuck in-memory locks when backend or network failures occur.
+  inFlightSubmissionIds.add(submissionId);
+  try {
+    // Step 4: Verify extension auth tokens and read selected target GitHub repository.
+    const isAuthenticated = await tokenValidator();
+    if (!isAuthenticated) {
+      throw new Error("User is not signed in");
+    }
+
+    const repoPath = await get_path();
+    if (!repoPath) {
+      throw new Error("No GitHub repository selected");
+    }
+
+    const { access } = await getToken();
+    const requestBody = {
+      ...submissionPayload,
+      submission_id: submissionId,
+      repo_path: repoPath,
+    };
+
+    // Step 5: Post accepted submission payload to FastAPI /datas.
+    // Why: Backend handles Postgres idempotency and authenticated GitHub Contents API upload.
+    const result = await sendJson("datas", requestBody, access);
+
+    // Step 6: Mark submission seen ONLY after backend confirms terminal uploaded/duplicate state.
+    if (result?.status === "uploaded" || result?.status === "duplicate") {
+      await markSubmissionSeen(submissionId);
+    }
+
+    console.log(
+      "LeetRevise sync result:",
+      JSON.stringify({
+        submission_id: submissionId,
+        status: result?.status || "unknown",
+        message: result?.message || "",
+      })
+    );
+    return result;
+  } finally {
+    inFlightSubmissionIds.delete(submissionId);
+  }
+}
+
+
+/**
+ * Route extension messages from the popup UI and content-script relay.
+ */
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request.type === "ACCEPTED_SUBMISSION") {
+    handleAcceptedSubmission(request.payload)
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((err) => {
+        console.log("LeetRevise sync error:", err?.message || "Sync failed");
+        sendResponse({ ok: false, error: err?.message || "Sync failed" });
+      });
+    return true;
+  }
+
   if (request.type === "GET_LATEST_DATA") {
     async function control() {
       try {
         const leetCookie = await getcookies();
         const csrf = await getCsrf();
-        const data = await sendData(leetCookie, csrf, false, "profile");
+        const data = await sendJson("profile", {
+          status_code: false,
+          cookies: leetCookie,
+          csrf_token: csrf,
+          repo_path: null,
+        });
         sendResponse(data);
       } catch (err) {
-        console.log(err);
+        console.log("LeetRevise profile error:", err?.message || "Failed to load profile");
         sendResponse({ status: false, error: err?.message || "Failed to load profile" });
       }
     }
@@ -107,7 +165,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const result = await tokenValidator();
         sendResponse({ data: result });
       } catch (err) {
-        console.log(err);
+        console.log("LeetRevise OAuth error:", err?.message || "OAuth failed");
         sendResponse({ data: false });
       }
     }
@@ -130,7 +188,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           sendResponse(null);
         }
       } catch (err) {
-        console.log(err);
+        console.log("LeetRevise token check error:", err?.message || "Check failed");
         sendResponse(null);
       }
     }
@@ -142,8 +200,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 });
 
 
+/**
+ * Launch interactive GitHub OAuth flow via chrome.identity and store returned JWTs.
+ *
+ * @returns {Promise<{access: string, refresh: string}>} Stored JWT access and refresh pair.
+ */
 async function initialTrigger() {
   return new Promise((resolve, reject) => {
+    // Step 1: Open FastAPI OAuth login endpoint in Chrome's web auth flow window.
     chrome.identity.launchWebAuthFlow(
       {
         url: `${API_BASE_URL}/accounts/github/login/`,
@@ -156,6 +220,7 @@ async function initialTrigger() {
         }
 
         try {
+          // Step 2: Parse extension redirect query parameters for tokens or OAuth errors.
           const parsedUrl = new URL(url);
           const errorParam = parsedUrl.searchParams.get("error");
           if (errorParam) {
@@ -170,6 +235,7 @@ async function initialTrigger() {
             return;
           }
 
+          // Step 3: Persist access and refresh JWTs in chrome.storage.local.
           chrome.storage.local
             .set({ access: accessValue, refresh: refreshValue })
             .then(() => resolve({ access: accessValue, refresh: refreshValue }))
@@ -183,6 +249,11 @@ async function initialTrigger() {
 }
 
 
+/**
+ * Read stored access and refresh JWTs from extension local storage.
+ *
+ * @returns {Promise<{access: string | undefined, refresh: string | undefined}>}
+ */
 async function getToken() {
   return new Promise((resolve) => {
     chrome.storage.local.get(["access", "refresh"], (result) => {
@@ -195,8 +266,15 @@ async function getToken() {
 }
 
 
+/**
+ * Exchange a refresh JWT at FastAPI POST /verify/ for a rotated access and refresh pair.
+ *
+ * @param {string} refresh - Current refresh JWT string.
+ * @returns {Promise<boolean>} True if token rotation succeeded and new tokens were saved.
+ */
 async function refreshToken(refresh) {
   try {
+    // Step 1: Request rotated token pair from FastAPI /verify/.
     const response = await fetch(`${API_BASE_URL}/verify/`, {
       method: "POST",
       headers: {
@@ -213,24 +291,32 @@ async function refreshToken(refresh) {
       return false;
     }
 
+    // Step 2: Persist the newly rotated access and refresh tokens.
     await chrome.storage.local.set({
       access: result.access,
       refresh: result.refresh,
     });
     return true;
   } catch (err) {
-    console.log("Error refreshing token:", err);
+    console.log("Error refreshing token:", err?.message || "Network error");
     return false;
   }
 }
 
 
+/**
+ * Verify that an access JWT exists and is unexpired, refreshing it automatically when needed.
+ *
+ * @returns {Promise<boolean>} True if a valid access JWT is available for API requests.
+ */
 async function tokenValidator() {
+  // Step 1: Load access and refresh tokens from storage.
   const { access, refresh } = await getToken();
   if (!access || !refresh) {
     return false;
   }
 
+  // Step 2: Decode JWT expiration and rotate via refreshToken() if expired.
   try {
     const decoded = decodeJwt(access);
     const now = Date.now() / 1000;
@@ -239,12 +325,17 @@ async function tokenValidator() {
     }
     return true;
   } catch (err) {
-    console.log("Invalid access token:", err);
+    console.log("Invalid access token:", err?.message || "Decode error");
     return false;
   }
 }
 
 
+/**
+ * Read the browser's LEETCODE_SESSION cookie for popup profile queries.
+ *
+ * @returns {Promise<string>} LEETCODE_SESSION cookie value.
+ */
 async function getcookies() {
   return new Promise((resolve, reject) => {
     chrome.cookies.get(
@@ -261,6 +352,11 @@ async function getcookies() {
 }
 
 
+/**
+ * Read the browser's LeetCode csrftoken cookie for popup profile queries.
+ *
+ * @returns {Promise<string>} csrftoken cookie value.
+ */
 async function getCsrf() {
   return new Promise((resolve, reject) => {
     chrome.cookies.get(
@@ -277,15 +373,16 @@ async function getCsrf() {
 }
 
 
-async function sendData(
-  cookie,
-  csrf,
-  status,
-  path,
-  repo_path = null,
-  access = null,
-  submission_id = null
-) {
+/**
+ * Send a JSON POST request to the FastAPI backend with optional Bearer authentication.
+ *
+ * @param {string} path - Backend route path without leading slash.
+ * @param {Record<string, unknown>} payload - JSON body object.
+ * @param {string | null} [access=null] - Optional Bearer access JWT.
+ * @returns {Promise<Record<string, unknown>>} Parsed JSON response from backend.
+ */
+async function sendJson(path, payload, access = null) {
+  // Step 1: Attach Authorization Bearer header only when an access token is supplied.
   const headers = {
     "Content-Type": "application/json",
   };
@@ -293,16 +390,7 @@ async function sendData(
     headers.Authorization = `Bearer ${access}`;
   }
 
-  const payload = {
-    status_code: status,
-    cookies: cookie,
-    csrf_token: csrf,
-    repo_path,
-  };
-  if (submission_id !== null) {
-    payload.submission_id = submission_id;
-  }
-
+  // Step 2: Execute POST request and surface FastAPI error details on non-2xx responses.
   const response = await fetch(`${API_BASE_URL}/${path}`, {
     method: "POST",
     headers,
@@ -317,6 +405,11 @@ async function sendData(
 }
 
 
+/**
+ * Retrieve the currently selected GitHub repository (`owner/repo`) from local storage.
+ *
+ * @returns {Promise<string | undefined>} Selected repository path, if configured.
+ */
 async function get_path() {
   return new Promise((resolve) => {
     chrome.storage.local.get(["repo"], (value) => {
