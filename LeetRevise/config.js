@@ -9,7 +9,7 @@ export const CONFIG_BY_ENV = {
     API_BASE_URL: "http://localhost:8000",
   },
   production: {
-    API_BASE_URL: "https://leetrevise.mohamedasifs.tech",
+    API_BASE_URL: "https://leetreviseb.mohamedasifs.tech",
   },
 };
 

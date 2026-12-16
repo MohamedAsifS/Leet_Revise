@@ -408,7 +408,7 @@ test("interceptor hooks XMLHttpRequest /check/ PENDING then Accepted cleanly", a
 
 test("config.js production target, popup bundle wiring, and onInstalled attach", async () => {
   assert.equal(ENV, "production");
-  assert.equal(API_BASE_URL, "https://leetrevise.mohamedasifs.tech");
+  assert.equal(API_BASE_URL, "https://leetreviseb.mohamedasifs.tech");
   assert.equal(resolveApiBaseUrl("development"), "http://localhost:8000");
   assert.throws(() => resolveApiBaseUrl("staging"));
 
@@ -440,7 +440,7 @@ test("config.js production target, popup bundle wiring, and onInstalled attach",
     payload: { submission_id: "2218539676", title: "Two Sum", lang: "python3", code: "x" },
   });
   assert.equal(res.ok, true);
-  assert.equal(postedUrls[0], "https://leetrevise.mohamedasifs.tech/datas");
+  assert.equal(postedUrls[0], "https://leetreviseb.mohamedasifs.tech/datas");
 });
 
 
