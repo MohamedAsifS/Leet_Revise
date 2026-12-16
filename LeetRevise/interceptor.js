@@ -30,12 +30,15 @@
     }
   `;
 
+  // Step 1: Prevent duplicate wrapping on hot-attach via chrome.scripting.
   if (globalScope.__leetReviseFetchPatched) {
     return;
   }
   globalScope.__leetReviseFetchPatched = true;
 
   const originalFetch = globalScope.fetch;
+  const OriginalXhr = globalScope.XMLHttpRequest;
+  const xhrRequestMeta = new WeakMap();
   const inFlightIds = new Set();
   const dispatchedIds = new Set();
 
@@ -61,20 +64,20 @@
   /**
    * Extract the numeric submission ID as a string from a LeetCode check URL.
    *
-   * @param {string} url - Request URL from window.fetch.
+   * @param {string} url - Request URL from fetch or XMLHttpRequest.
    * @returns {string | null} Submission ID string, or null for non-submission URLs.
    */
   function extractSubmissionId(url) {
     // Step 1: Match only numeric submission IDs on /submissions/detail/<id>/(v2/)?check/.
     // Why: Automatically ignores "Run Code" URLs (runcode_...) and unrelated API calls.
-    const match = url.match(CHECK_URL_PATTERN);
+    const match = String(url || "").match(CHECK_URL_PATTERN);
     return match ? match[1] : null;
   }
 
   /**
-   * Check whether a cloned /v2/check/ response represents a finished Accepted verdict.
+   * Check whether a parsed /check/ response represents a finished Accepted verdict.
    *
-   * @param {unknown} data - Parsed JSON body from /submissions/detail/<id>/v2/check/.
+   * @param {unknown} data - Parsed JSON body from /submissions/detail/<id>/(v2/)?check/.
    * @returns {boolean} True only when judging finished and the submission was Accepted.
    */
   function isAcceptedCheckPayload(data) {
@@ -83,7 +86,7 @@
     }
     return (
       data.state === "SUCCESS" &&
-      (data.status_code === 10 || data.status_msg === "Accepted")
+      (Number(data.status_code) === 10 || data.status_msg === "Accepted")
     );
   }
 
@@ -101,7 +104,7 @@
   /**
    * Fetch full code, metrics, and question HTML using LeetCode's submissionIdV2 GraphQL query.
    *
-   * @param {string} submissionId - Submission ID string extracted from /v2/check/.
+   * @param {string} submissionId - Submission ID string extracted from /check/.
    * @returns {Promise<object>} Normalized Accepted submission payload for the relay/backend.
    */
   async function fetchAcceptedDetails(submissionId) {
@@ -170,25 +173,25 @@
   }
 
   /**
-   * Inspect a cloned /v2/check/ response and forward Accepted submissions to the extension.
+   * Process a parsed /check/ response payload and dispatch Accepted submissions once.
    *
    * @param {string} submissionId - Numeric submission ID string.
-   * @param {Response} clonedResponse - Cloned fetch Response safe to read out-of-band.
+   * @param {unknown} checkData - Parsed JSON body from fetch or XHR /check/ response.
    * @returns {Promise<void>}
    */
-  async function inspectCheckResponse(submissionId, clonedResponse) {
-    // Step 1: Parse the cloned JSON body so the original Response stream stays untouched.
-    // Why: LeetCode's own UI reads the original Response without delay or stream locks.
-    let checkData;
-    try {
-      checkData = await clonedResponse.json();
-    } catch {
+  async function processCheckData(submissionId, checkData) {
+    // Step 1: Ignore pending/started checks before performing any extra requests.
+    if (!checkData || typeof checkData !== "object" || checkData.state !== "SUCCESS") {
       return;
     }
 
-    // Step 2: Ignore pending, judging, and rejected verdicts before making any network calls.
-    // Why: Only Accepted submissions should trigger GraphQL detail reads and GitHub sync.
+    // Step 2: Log non-Accepted terminal verdicts cleanly and skip sync.
     if (!isAcceptedCheckPayload(checkData)) {
+      console.log(
+        "[LeetRevise] Submission skipped:",
+        submissionId,
+        checkData.status_msg || checkData.status_code || "not Accepted"
+      );
       return;
     }
 
@@ -214,34 +217,87 @@
         targetOrigin
       );
       dispatchedIds.add(submissionId);
+      console.log("[LeetRevise] Accepted submission captured:", submissionId);
     } catch (err) {
-      console.log("LeetRevise interceptor skipped submission:", submissionId, err?.message);
+      console.log("[LeetRevise] Skipped submission:", submissionId, err?.message);
     } finally {
       inFlightIds.delete(submissionId);
     }
   }
 
   /**
-   * Wrap window.fetch to passively inspect cloned submission check responses.
+   * Inspect a cloned fetch Response without touching the original stream returned to LeetCode.
    *
-   * @param {...unknown} args - Standard window.fetch arguments.
-   * @returns {Promise<Response>} Original Response object passed untouched to LeetCode UI.
+   * @param {string} submissionId - Numeric submission ID string.
+   * @param {Response} clonedResponse - Cloned fetch Response safe to read out-of-band.
+   * @returns {Promise<void>}
    */
-  globalScope.fetch = async function interceptedFetch(...args) {
-    // Step 1: Execute the real browser fetch and immediately preserve the original Response.
-    const response = await originalFetch.apply(this, args);
-
-    // Step 2: Inspect a cloned copy asynchronously only for successful submission check URLs.
+  async function inspectFetchCheckResponse(submissionId, clonedResponse) {
+    let checkData;
     try {
-      const url = extractRequestUrl(args[0]);
-      const submissionId = extractSubmissionId(url);
-      if (submissionId && response.ok && typeof response.clone === "function") {
-        inspectCheckResponse(submissionId, response.clone());
-      }
-    } catch (err) {
-      console.log("LeetRevise fetch inspection error:", err?.message);
+      checkData = await clonedResponse.json();
+    } catch {
+      return;
     }
+    await processCheckData(submissionId, checkData);
+  }
 
-    return response;
-  };
+  // Step 2: Hook window.fetch when available in the MAIN world.
+  if (typeof originalFetch === "function") {
+    globalScope.fetch = async function interceptedFetch(...args) {
+      const response = await originalFetch.apply(this, args);
+      try {
+        const url = extractRequestUrl(args[0]) || response?.url || "";
+        const submissionId = extractSubmissionId(url);
+        if (submissionId && response?.ok && typeof response.clone === "function") {
+          inspectFetchCheckResponse(submissionId, response.clone());
+        }
+      } catch (err) {
+        console.log("[LeetRevise] Fetch inspection error:", err?.message);
+      }
+      return response;
+    };
+  }
+
+  // Step 3: Also hook XMLHttpRequest for bundles/clients calling /check/ via XHR or axios.
+  // Why: Guarantees interception even if a page bundle uses XMLHttpRequest or cached fetch.
+  if (OriginalXhr && OriginalXhr.prototype) {
+    const originalOpen = OriginalXhr.prototype.open;
+    const originalSend = OriginalXhr.prototype.send;
+
+    OriginalXhr.prototype.open = function interceptedXhrOpen(method, url, ...rest) {
+      xhrRequestMeta.set(this, { url: String(url || "") });
+      return originalOpen.call(this, method, url, ...rest);
+    };
+
+    OriginalXhr.prototype.send = function interceptedXhrSend(...args) {
+      this.addEventListener(
+        "load",
+        function onLoadInspect() {
+          try {
+            if (this.status < 200 || this.status >= 300) {
+              return;
+            }
+            const meta = xhrRequestMeta.get(this);
+            const url = this.responseURL || meta?.url || "";
+            const submissionId = extractSubmissionId(url);
+            if (!submissionId) {
+              return;
+            }
+            const rawBody =
+              this.responseType === "json"
+                ? this.response
+                : JSON.parse(String(this.responseText || "null"));
+            processCheckData(submissionId, rawBody);
+          } catch (err) {
+            console.log("[LeetRevise] XHR inspection error:", err?.message);
+          }
+        },
+        { once: true }
+      );
+      return originalSend.apply(this, args);
+    };
+  }
+
+  console.log("[LeetRevise] Interceptor active (fetch + XHR)");
 })(globalThis);

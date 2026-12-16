@@ -1,7 +1,55 @@
 // background.js
-const API_BASE_URL = "http://localhost:8000";
+import { API_BASE_URL } from "./config.js";
+
 const SUBMISSION_ID_PATTERN = /^[0-9]+$/;
 const inFlightSubmissionIds = new Set();
+
+
+/**
+ * Attach relay.js and interceptor.js to already-open leetcode.com tabs after reload/startup.
+ *
+ * @returns {Promise<void>}
+ */
+async function attachToOpenLeetCodeTabs() {
+  if (!chrome.tabs?.query || !chrome.scripting?.executeScript) {
+    return;
+  }
+
+  // Step 1: Query active LeetCode tabs left open before the extension installed or reloaded.
+  // Why: Chrome MV3 does not auto-inject declared content_scripts into pre-existing tabs.
+  const tabs = await chrome.tabs.query({ url: ["https://leetcode.com/*"] });
+  for (const tab of tabs) {
+    if (typeof tab.id !== "number") {
+      continue;
+    }
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ["relay.js"],
+        world: "ISOLATED",
+      });
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ["interceptor.js"],
+        world: "MAIN",
+      });
+    } catch (err) {
+      console.log("[LeetRevise] Skipped tab attach:", tab.id, err?.message || "Unavailable");
+    }
+  }
+}
+
+if (chrome.runtime?.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    attachToOpenLeetCodeTabs().catch(() => {});
+  });
+}
+
+if (chrome.runtime?.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    attachToOpenLeetCodeTabs().catch(() => {});
+  });
+}
 
 
 /**

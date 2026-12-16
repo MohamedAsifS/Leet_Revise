@@ -5,6 +5,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
+import { API_BASE_URL, ENV, resolveApiBaseUrl } from "../LeetRevise/config.js";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_DIR = path.resolve(__dirname, "../LeetRevise");
 
@@ -32,10 +34,40 @@ function createJsonResponse(ok, status, body) {
 }
 
 
-function loadInterceptorHarness({ checkHandlers, graphqlHandler }) {
+function loadInterceptorHarness({ checkHandlers, graphqlHandler, xhrHandlers = null }) {
   const postedMessages = [];
   const sentRequests = [];
   const originalResponses = new WeakSet();
+
+  class MockXMLHttpRequest {
+    constructor() {
+      this._listeners = {};
+      this.status = 0;
+      this.responseType = "";
+      this.responseText = "";
+      this.response = null;
+      this.responseURL = "";
+    }
+    open(method, url) {
+      this._method = method;
+      this._url = url;
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners[type]) this._listeners[type] = [];
+      this._listeners[type].push(fn);
+    }
+    async send() {
+      if (!xhrHandlers) return;
+      const res = await xhrHandlers(this._url);
+      this.status = res.status;
+      this.responseURL = res.responseURL || this._url;
+      this.responseText = res.responseText;
+      this.response = res.response ?? res.responseText;
+      for (const fn of this._listeners.load || []) {
+        fn.call(this);
+      }
+    }
+  }
 
   const originalFetch = async (resource, init = {}) => {
     const url = typeof resource === "string" ? resource : resource?.url || "";
@@ -60,6 +92,8 @@ function loadInterceptorHarness({ checkHandlers, graphqlHandler }) {
       }
     },
     Set,
+    WeakMap,
+    XMLHttpRequest: MockXMLHttpRequest,
     console: { log: () => {} },
     document: { cookie: "csrftoken=csrf-secret-value; other=1" },
     location: { origin: "https://leetcode.com" },
@@ -72,11 +106,11 @@ function loadInterceptorHarness({ checkHandlers, graphqlHandler }) {
   const code = fs.readFileSync(path.join(EXT_DIR, "interceptor.js"), "utf8");
   vm.runInNewContext(code, sandbox);
 
-  return { sandbox, postedMessages, sentRequests, originalResponses };
+  return { sandbox, postedMessages, sentRequests, originalResponses, MockXMLHttpRequest };
 }
 
 
-function loadBackgroundHarness({ fetchImpl }) {
+function loadBackgroundHarness({ fetchImpl, openTabs = [] }) {
   const localStore = {
     access: makeJwtWithExp(Math.floor(Date.now() / 1000) + 3600),
     refresh: "refresh-secret-token",
@@ -84,11 +118,14 @@ function loadBackgroundHarness({ fetchImpl }) {
   };
   const sessionStore = {};
   const listeners = [];
+  const installedListeners = [];
+  const executedScripts = [];
   const logLines = [];
 
   const sandbox = {
     URL,
     Set,
+    API_BASE_URL,
     atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
     console: {
       log: (...args) => logLines.push(args.map(String).join(" ")),
@@ -99,7 +136,19 @@ function loadBackgroundHarness({ fetchImpl }) {
         onMessage: {
           addListener: (fn) => listeners.push(fn),
         },
+        onInstalled: {
+          addListener: (fn) => installedListeners.push(fn),
+        },
+        onStartup: {
+          addListener: () => {},
+        },
         lastError: null,
+      },
+      tabs: {
+        query: async () => openTabs,
+      },
+      scripting: {
+        executeScript: async (details) => executedScripts.push(details),
       },
       storage: {
         local: {
@@ -124,7 +173,8 @@ function loadBackgroundHarness({ fetchImpl }) {
   };
   sandbox.globalThis = sandbox;
 
-  const code = fs.readFileSync(path.join(EXT_DIR, "background.js"), "utf8");
+  const rawCode = fs.readFileSync(path.join(EXT_DIR, "background.js"), "utf8");
+  const code = rawCode.replace(/^import\s+\{\s*API_BASE_URL\s*\}\s+from\s+"\.\/config\.js";/m, "");
   vm.runInNewContext(code, sandbox);
 
   async function sendRuntimeMessage(message) {
@@ -139,7 +189,14 @@ function loadBackgroundHarness({ fetchImpl }) {
     });
   }
 
-  return { sendRuntimeMessage, sessionStore, localStore, logLines };
+  return {
+    sendRuntimeMessage,
+    installedListeners,
+    executedScripts,
+    sessionStore,
+    localStore,
+    logLines,
+  };
 }
 
 
@@ -282,8 +339,108 @@ test("relay forwards only trusted MAIN world ACCEPTED_SUBMISSION messages", () =
       payload: { submission_id: "2218539676" },
     },
   });
-  assert.equal(sentToBg.length, 1);
-  assert.equal(sentToBg[0].payload.submission_id, "2218539676");
+  // Second injection into the same ISOLATED world must be a no-op (single forward).
+  vm.runInContext(code, context);
+  messageListener({
+    source: vmGlobal,
+    origin: "https://leetcode.com",
+    data: {
+      source: "leetrevise-interceptor",
+      type: "ACCEPTED_SUBMISSION",
+      payload: { submission_id: "2218539676" },
+    },
+  });
+  assert.equal(sentToBg.length, 2);
+});
+
+
+test("interceptor hooks XMLHttpRequest /check/ PENDING then Accepted cleanly", async () => {
+  let xhrCall = 0;
+  const harness = loadInterceptorHarness({
+    checkHandlers: async () => createJsonResponse(true, 200, {}),
+    graphqlHandler: async () =>
+      createJsonResponse(true, 200, {
+        data: {
+          submissionDetails: {
+            id: "2218539999",
+            statusCode: 10,
+            runtimeDisplay: "2 ms",
+            memoryDisplay: "17.1 MB",
+            code: "print(2)",
+            runtimePercentile: 99.0,
+            lang: { name: "python3" },
+            question: {
+              questionFrontendId: "20",
+              title: "Valid Parentheses",
+              content: "<p>Valid</p>",
+            },
+          },
+        },
+      }),
+    xhrHandlers: async () => {
+      xhrCall++;
+      if (xhrCall === 1) {
+        return { status: 200, responseText: JSON.stringify({ state: "PENDING" }) };
+      }
+      return {
+        status: 200,
+        responseText: JSON.stringify({ state: "SUCCESS", status_code: 10, status_msg: "Accepted" }),
+      };
+    },
+  });
+
+  const xhr1 = new harness.sandbox.XMLHttpRequest();
+  xhr1.open("GET", "https://leetcode.com/submissions/detail/2218539999/check/");
+  await xhr1.send();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(harness.postedMessages.length, 0);
+
+  const xhr2 = new harness.sandbox.XMLHttpRequest();
+  xhr2.open("GET", "https://leetcode.com/submissions/detail/2218539999/check/");
+  await xhr2.send();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(JSON.parse(xhr2.responseText).status_code, 10);
+  assert.equal(harness.postedMessages.length, 1);
+  assert.equal(harness.postedMessages[0].data.payload.submission_id, "2218539999");
+});
+
+
+test("config.js production target, popup bundle wiring, and onInstalled attach", async () => {
+  assert.equal(ENV, "production");
+  assert.equal(API_BASE_URL, "https://leetrevise.mohamedasifs.tech");
+  assert.equal(resolveApiBaseUrl("development"), "http://localhost:8000");
+  assert.throws(() => resolveApiBaseUrl("staging"));
+
+  const bundleText = fs.readFileSync(path.join(EXT_DIR, "assets/index-DGXFpLEo.js"), "utf8");
+  assert.equal(bundleText.includes("localhost:8000"), false);
+  assert.equal(bundleText.startsWith('import{API_BASE_URL as _lrApiBaseUrl}from"../config.js";'), true);
+
+  const postedUrls = [];
+  const harness = loadBackgroundHarness({
+    openTabs: [{ id: 101 }],
+    fetchImpl: async (url) => {
+      postedUrls.push(url);
+      return createJsonResponse(true, 200, { status: "uploaded", submission_id: "2218539676" });
+    },
+  });
+
+  for (const fn of harness.installedListeners) {
+    fn();
+  }
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(harness.executedScripts.length, 2);
+  assert.equal(harness.executedScripts[0].files[0], "relay.js");
+  assert.equal(harness.executedScripts[0].world, "ISOLATED");
+  assert.equal(harness.executedScripts[1].files[0], "interceptor.js");
+  assert.equal(harness.executedScripts[1].world, "MAIN");
+
+  const res = await harness.sendRuntimeMessage({
+    type: "ACCEPTED_SUBMISSION",
+    payload: { submission_id: "2218539676", title: "Two Sum", lang: "python3", code: "x" },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(postedUrls[0], "https://leetrevise.mohamedasifs.tech/datas");
 });
 
 
