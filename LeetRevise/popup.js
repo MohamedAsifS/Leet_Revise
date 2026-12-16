@@ -1,6 +1,23 @@
 import { API_BASE_URL, ENV } from "./config.js";
 
 
+export function computeDifficultyWidths(easy, medium, hard) {
+  const e = Math.max(0, Number(easy) || 0);
+  const m = Math.max(0, Number(medium) || 0);
+  const h = Math.max(0, Number(hard) || 0);
+  const total = e + m + h;
+  if (total === 0) {
+    return { total: 0, easyPct: 0, mediumPct: 0, hardPct: 0 };
+  }
+  return {
+    total,
+    easyPct: Number(((e / total) * 100).toFixed(2)),
+    mediumPct: Number(((m / total) * 100).toFixed(2)),
+    hardPct: Number(((h / total) * 100).toFixed(2)),
+  };
+}
+
+
 export function resolveTabState(tabName) {
   const activeTab = tabName === "submissions" ? "submissions" : "overview";
   return {
@@ -241,24 +258,10 @@ function buildGitHubRepoUrl(repoPath) {
 }
 
 
-function renderMetricChip(parent, text) {
-  const chip = document.createElement("span");
-  chip.className = "metric-chip";
-  chip.textContent = text;
-  parent.appendChild(chip);
-}
-
-
-/**
- * Render the Last Submission spotlight card and scrollable history list safely using textContent.
- *
- * @param {{ latest: Record<string, unknown> | null, history: Array<Record<string, unknown>> }} state
- * @returns {void}
- */
 function renderSubmissionSections(state) {
   const latestEmpty = document.getElementById("latest-empty");
   const latestContent = document.getElementById("latest-content");
-  const latestPill = document.getElementById("latest-status-pill");
+  const latestStatus = document.getElementById("latest-status-pill");
   const latestTitleLink = document.getElementById("latest-title-link");
   const latestTime = document.getElementById("latest-time");
   const latestMetrics = document.getElementById("latest-metrics");
@@ -269,8 +272,8 @@ function renderSubmissionSections(state) {
   if (!state.latest) {
     latestEmpty.classList.remove("hidden");
     latestContent.classList.add("hidden");
-    latestPill.className = "pill pill-neutral";
-    latestPill.textContent = "Waiting";
+    latestStatus.className = "status-text status-muted";
+    latestStatus.textContent = "Waiting";
   } else {
     const item = state.latest;
     const statusText = String(item.status || "uploaded");
@@ -278,14 +281,14 @@ function renderSubmissionSections(state) {
     latestContent.classList.remove("hidden");
 
     if (statusText === "failed") {
-      latestPill.className = "pill pill-error";
-      latestPill.textContent = "Failed";
+      latestStatus.className = "status-text status-error";
+      latestStatus.textContent = "Failed";
     } else if (statusText === "duplicate") {
-      latestPill.className = "pill pill-warn";
-      latestPill.textContent = "Duplicate";
+      latestStatus.className = "status-text status-warn";
+      latestStatus.textContent = "Duplicate";
     } else {
-      latestPill.className = "pill pill-success";
-      latestPill.textContent = "Uploaded";
+      latestStatus.className = "status-text status-success";
+      latestStatus.textContent = "Uploaded";
     }
 
     const submissionUrl = buildSubmissionUrl(item.submission_id);
@@ -294,21 +297,12 @@ function renderSubmissionSections(state) {
     latestCodeLink.href = submissionUrl;
     latestTime.textContent = formatRelativeTime(item.synced_at);
 
-    latestMetrics.textContent = "";
-    if (item.lang) {
-      renderMetricChip(latestMetrics, String(item.lang));
-    }
-    if (item.runtime_display) {
-      renderMetricChip(latestMetrics, String(item.runtime_display));
-    }
-    if (item.memory_display) {
-      renderMetricChip(latestMetrics, String(item.memory_display));
-    }
+    const metrics = [item.lang, item.runtime_display, item.memory_display].filter(Boolean);
     if (typeof item.runtime_percentile === "number") {
-      renderMetricChip(latestMetrics, `Beats ${Math.round(item.runtime_percentile)}%`);
+      metrics.push(`beats ${Math.round(item.runtime_percentile)}%`);
     }
-
-    latestRepo.textContent = item.repo_path ? `Repo: ${String(item.repo_path)}` : "Repo not set";
+    latestMetrics.textContent = metrics.join(" · ");
+    latestRepo.textContent = item.repo_path ? String(item.repo_path) : "No repository selected";
 
     if (statusText === "failed" && item.error) {
       latestErrorMsg.textContent = String(item.error);
@@ -404,19 +398,34 @@ async function loadProfileCard() {
   }
 
   const stats = Array.isArray(data.submission) ? data.submission : [];
+  const easyCount = Number(stats[0]?.count ?? 0);
+  const mediumCount = Number(stats[1]?.count ?? 0);
+  const hardCount = Number(stats[2]?.count ?? 0);
+  const widths = computeDifficultyWidths(easyCount, mediumCount, hardCount);
+
   document.getElementById("profile-avatar").src =
     data.avatar && String(data.avatar).startsWith("https://")
       ? String(data.avatar)
       : "./final_48.png";
   document.getElementById("profile-username").textContent = String(data.usernmae || "Coder");
-  document.getElementById("profile-country").textContent = String(data.country || "Global");
-  document.getElementById("profile-rank").textContent = data.ranking
-    ? `Rank #${data.ranking}`
-    : "LeetCode";
 
-  document.getElementById("stat-easy").textContent = String(stats[0]?.count ?? 0);
-  document.getElementById("stat-medium").textContent = String(stats[1]?.count ?? 0);
-  document.getElementById("stat-hard").textContent = String(stats[2]?.count ?? 0);
+  const metaParts = [];
+  if (data.country) {
+    metaParts.push(String(data.country));
+  }
+  if (data.ranking) {
+    metaParts.push(`#${Number(data.ranking).toLocaleString()}`);
+  }
+  document.getElementById("profile-meta").textContent = metaParts.join(" · ") || "LeetCode";
+
+  document.getElementById("stat-total").textContent = String(widths.total);
+  document.getElementById("stat-easy").textContent = String(easyCount);
+  document.getElementById("stat-medium").textContent = String(mediumCount);
+  document.getElementById("stat-hard").textContent = String(hardCount);
+
+  document.getElementById("seg-easy").style.width = `${widths.easyPct}%`;
+  document.getElementById("seg-medium").style.width = `${widths.mediumPct}%`;
+  document.getElementById("seg-hard").style.width = `${widths.hardPct}%`;
   contentEl.classList.remove("hidden");
 }
 
@@ -451,7 +460,7 @@ async function loadRepoAndSubmissions(accessToken) {
       opt.textContent = "No repositories found";
       repoSelect.appendChild(opt);
       repoSelect.disabled = true;
-      repoPill.className = "pill pill-warn";
+      repoPill.className = "status-text status-warn";
       repoPill.textContent = "Empty";
       repoHint.textContent = "Create a GitHub repository first.";
       updateRepoLink(openRepoLink, "");
@@ -468,21 +477,21 @@ async function loadRepoAndSubmissions(accessToken) {
       updateRepoLink(openRepoLink, chosen.repo);
 
       if (chosen.source === "backend") {
-        repoPill.className = "pill pill-success";
+        repoPill.className = "status-text status-success";
         repoPill.textContent = "Synced";
-        repoHint.textContent = "Restored your saved repository.";
+        repoHint.textContent = "";
       } else if (chosen.source === "auto") {
-        repoPill.className = "pill pill-warn";
+        repoPill.className = "status-text status-warn";
         repoPill.textContent = "Auto-selected";
         repoHint.textContent = "Pick your preferred repository above.";
       } else {
-        repoPill.className = "pill pill-success";
+        repoPill.className = "status-text status-success";
         repoPill.textContent = "Saved";
         repoHint.textContent = "";
       }
     }
   } else {
-    repoPill.className = "pill pill-error";
+    repoPill.className = "status-text status-error";
     repoPill.textContent = "Error";
     repoHint.textContent = String(repoRes.data?.message || repoRes.data?.detail || "Could not load repos.");
   }
@@ -516,7 +525,7 @@ export async function initPopup() {
   versionBadge.textContent = `v${manifestVersion}`;
   if (ENV !== "production") {
     envBadge.classList.remove("hidden");
-    envBadge.textContent = ENV === "development" ? "DEV" : ENV.toUpperCase();
+    envBadge.textContent = ENV === "development" ? "dev" : ENV.toLowerCase();
   } else {
     envBadge.classList.add("hidden");
   }
@@ -591,7 +600,7 @@ export async function initPopup() {
     }
     await chrome.storage.local.set({ repo: chosenRepo });
     updateRepoLink(openRepoLink, chosenRepo);
-    repoPill.className = "pill pill-neutral";
+    repoPill.className = "status-text status-muted";
     repoPill.textContent = "Saving";
 
     const saveRes = await fetchBackendJson("/repo/selected", tokenState.access, {
@@ -600,11 +609,11 @@ export async function initPopup() {
     }).catch(() => ({ ok: false, data: {} }));
 
     if (saveRes.ok) {
-      repoPill.className = "pill pill-success";
+      repoPill.className = "status-text status-success";
       repoPill.textContent = "Saved";
-      repoHint.textContent = `Target: ${chosenRepo}`;
+      repoHint.textContent = "";
     } else {
-      repoPill.className = "pill pill-warn";
+      repoPill.className = "status-text status-warn";
       repoPill.textContent = "Local only";
       repoHint.textContent = "Saved locally; server sync will retry later.";
     }

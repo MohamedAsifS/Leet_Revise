@@ -8,6 +8,7 @@ import vm from "node:vm";
 import { API_BASE_URL, ENV, resolveApiBaseUrl } from "../LeetRevise/config.js";
 import {
   chooseInitialRepo,
+  computeDifficultyWidths,
   formatRelativeTime,
   formatSubmissionTitle,
   mergeSubmissionDisplay,
@@ -467,6 +468,7 @@ test("config.js development target, anti-slop popup UI assets, and onInstalled a
     "axios.min.js",
     "jwt-decode.min.js",
     "vite.svg",
+    "privacy.html",
     "assets/index-DGXFpLEo.js",
     "assets/index-BV4UwSpq.css",
   ]) {
@@ -476,18 +478,20 @@ test("config.js development target, anti-slop popup UI assets, and onInstalled a
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
   assert.equal(manifest.version, "1.2.0");
 
-  assert.equal(fs.existsSync(path.join(EXT_DIR, "privacy.html")), true);
-  const privacyHtml = fs.readFileSync(path.join(EXT_DIR, "privacy.html"), "utf8");
-  assert.equal(privacyHtml.includes("LeetRevise Privacy Policy"), true);
-
   const htmlText = fs.readFileSync(path.join(EXT_DIR, "index.html"), "utf8");
   assert.equal(htmlText.includes("<title>LeetRevise</title>"), true);
   assert.equal(htmlText.includes("./vendor/lottie.min.js"), true);
   assert.equal(htmlText.includes("./popup.js"), true);
   assert.equal(htmlText.includes("./popup.css"), true);
-  assert.equal(htmlText.includes("./privacy.html"), true);
+  assert.equal(
+    htmlText.includes("https://mohamedasifs.github.io/LeetRevise_Privacy_Policy/PrivacyPolicy.html"),
+    true,
+  );
   assert.equal(htmlText.includes("tab-btn-overview"), true);
   assert.equal(htmlText.includes("tab-btn-submissions"), true);
+  assert.equal(htmlText.includes("seg-easy"), true);
+  assert.equal(htmlText.includes("card-surface"), false);
+  assert.equal(htmlText.includes("stat-tile"), false);
   assert.equal(htmlText.includes("Encrypted OAuth"), false);
   assert.equal(htmlText.includes("MV3 Auto-Capture"), false);
   assert.equal(htmlText.includes("Push Accepted Solutions Automatically"), false);
@@ -662,7 +666,20 @@ test("background OAuth Need_Token passes getRedirectURL(), logs out, and surface
 });
 
 
-test("popup helper functions choose repo, switch tabs, format metadata, and merge history", () => {
+test("popup helper functions choose repo, switch tabs, compute bars, format metadata, and merge history", () => {
+  assert.deepEqual(computeDifficultyWidths(0, 0, 0), {
+    total: 0,
+    easyPct: 0,
+    mediumPct: 0,
+    hardPct: 0,
+  });
+  assert.deepEqual(computeDifficultyWidths(50, 30, 20), {
+    total: 100,
+    easyPct: 50,
+    mediumPct: 30,
+    hardPct: 20,
+  });
+
   assert.deepEqual(resolveTabState("overview"), {
     activeTab: "overview",
     showOverview: true,
