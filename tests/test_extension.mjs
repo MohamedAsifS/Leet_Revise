@@ -11,6 +11,7 @@ import {
   formatRelativeTime,
   formatSubmissionTitle,
   mergeSubmissionDisplay,
+  resolveTabState,
 } from "../LeetRevise/popup.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -116,7 +117,7 @@ function loadInterceptorHarness({ checkHandlers, graphqlHandler, xhrHandlers = n
 }
 
 
-function loadBackgroundHarness({ fetchImpl, openTabs = [] }) {
+function loadBackgroundHarness({ fetchImpl, openTabs = [], launchWebAuthFlowImpl = null }) {
   const localStore = {
     access: makeJwtWithExp(Math.floor(Date.now() / 1000) + 3600),
     refresh: "refresh-secret-token",
@@ -129,6 +130,9 @@ function loadBackgroundHarness({ fetchImpl, openTabs = [] }) {
   const logLines = [];
 
   const sandbox = {
+    AbortController,
+    setTimeout,
+    clearTimeout,
     URL,
     Set,
     API_BASE_URL,
@@ -138,6 +142,16 @@ function loadBackgroundHarness({ fetchImpl, openTabs = [] }) {
     },
     fetch: fetchImpl,
     chrome: {
+      identity: {
+        getRedirectURL: () => "https://dodmlbiplecabpodpggagoeaigpklgpf.chromiumapp.org/",
+        launchWebAuthFlow: (details, cb) => {
+          if (launchWebAuthFlowImpl) {
+            launchWebAuthFlowImpl(details, cb);
+            return;
+          }
+          cb(null);
+        },
+      },
       runtime: {
         onMessage: {
           addListener: (fn) => listeners.push(fn),
@@ -443,10 +457,10 @@ test("interceptor hooks XMLHttpRequest /check/ PENDING then Accepted cleanly", a
 });
 
 
-test("config.js production target, popup UI assets, and onInstalled attach", async () => {
-  assert.equal(ENV, "production");
-  assert.equal(API_BASE_URL, "https://leetreviseb.mohamedasifs.tech");
-  assert.equal(resolveApiBaseUrl("development"), "http://localhost:8000");
+test("config.js development target, anti-slop popup UI assets, and onInstalled attach", async () => {
+  assert.equal(ENV, "development");
+  assert.equal(API_BASE_URL, "http://localhost:8000");
+  assert.equal(resolveApiBaseUrl("production"), "https://leetreviseb.mohamedasifs.tech");
   assert.throws(() => resolveApiBaseUrl("staging"));
 
   for (const legacyFile of [
@@ -462,11 +476,21 @@ test("config.js production target, popup UI assets, and onInstalled attach", asy
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
   assert.equal(manifest.version, "1.2.0");
 
+  assert.equal(fs.existsSync(path.join(EXT_DIR, "privacy.html")), true);
+  const privacyHtml = fs.readFileSync(path.join(EXT_DIR, "privacy.html"), "utf8");
+  assert.equal(privacyHtml.includes("LeetRevise Privacy Policy"), true);
+
   const htmlText = fs.readFileSync(path.join(EXT_DIR, "index.html"), "utf8");
   assert.equal(htmlText.includes("<title>LeetRevise</title>"), true);
   assert.equal(htmlText.includes("./vendor/lottie.min.js"), true);
   assert.equal(htmlText.includes("./popup.js"), true);
   assert.equal(htmlText.includes("./popup.css"), true);
+  assert.equal(htmlText.includes("./privacy.html"), true);
+  assert.equal(htmlText.includes("tab-btn-overview"), true);
+  assert.equal(htmlText.includes("tab-btn-submissions"), true);
+  assert.equal(htmlText.includes("Encrypted OAuth"), false);
+  assert.equal(htmlText.includes("MV3 Auto-Capture"), false);
+  assert.equal(htmlText.includes("Push Accepted Solutions Automatically"), false);
   assert.equal(htmlText.includes("index-DGXFpLEo.js"), false);
 
   const lottieLib = fs.readFileSync(path.join(EXT_DIR, "vendor/lottie.min.js"), "utf8");
@@ -504,7 +528,7 @@ test("config.js production target, popup UI assets, and onInstalled attach", asy
     payload: { submission_id: "2218539676", title: "Two Sum", lang: "python3", code: "x" },
   });
   assert.equal(res.ok, true);
-  assert.equal(postedUrls[0], "https://leetreviseb.mohamedasifs.tech/datas");
+  assert.equal(postedUrls[0], "http://localhost:8000/datas");
 });
 
 
@@ -567,7 +591,7 @@ test("background clears inFlight in finally, retries failures, and marks seen on
   assert.equal(joinedLogs.includes(harness.localStore.access), false);
   assert.equal(joinedLogs.includes("lc-session-secret"), false);
 
-  // Ensure SIGN_OUT clears tokens, repo, lastSubmission, and seenSubmissionIds.
+  // Ensure SIGN_OUT calls /accounts/logout/ and clears storage keys without throwing.
   const signOutRes = await harness.sendRuntimeMessage({ type: "SIGN_OUT" });
   assert.equal(signOutRes.ok, true);
   assert.equal(harness.localStore.access, undefined);
@@ -575,10 +599,81 @@ test("background clears inFlight in finally, retries failures, and marks seen on
   assert.equal(harness.localStore.repo, undefined);
   assert.equal(harness.localStore.lastSubmission, undefined);
   assert.equal(harness.sessionStore.seenSubmissionIds, undefined);
+
+  // Verify ToCheck when signed out returns null cleanly without throwing in tokenValidator().
+  const checkAfterLogout = await harness.sendRuntimeMessage({ type: "ToCheck" });
+  assert.equal(checkAfterLogout, null);
 });
 
 
-test("popup helper functions choose repo, format metadata, and merge history", () => {
+test("background OAuth Need_Token passes getRedirectURL(), logs out, and surfaces errors", async () => {
+  const oauthUrls = [];
+  const logoutCalls = [];
+  const freshAccess = makeJwtWithExp(Math.floor(Date.now() / 1000) + 3600);
+
+  const okHarness = loadBackgroundHarness({
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/accounts/logout/")) {
+        logoutCalls.push(JSON.parse(init.body));
+        return createJsonResponse(true, 200, { ok: true });
+      }
+      return createJsonResponse(true, 200, {});
+    },
+    launchWebAuthFlowImpl: (details, cb) => {
+      oauthUrls.push(details.url);
+      cb(
+        `https://dodmlbiplecabpodpggagoeaigpklgpf.chromiumapp.org/?access=${encodeURIComponent(
+          freshAccess,
+        )}&refresh=fresh-refresh-jwt`,
+      );
+    },
+  });
+
+  // Start signed out.
+  delete okHarness.localStore.access;
+  delete okHarness.localStore.refresh;
+  assert.equal(await okHarness.sendRuntimeMessage({ type: "ToCheck" }), null);
+
+  const loginRes = await okHarness.sendRuntimeMessage({ type: "Need_Token" });
+  assert.equal(loginRes.data, true);
+  assert.equal(loginRes.error, null);
+  assert.equal(
+    oauthUrls[0],
+    "http://localhost:8000/accounts/github/login/?redirect_uri=https%3A%2F%2Fdodmlbiplecabpodpggagoeaigpklgpf.chromiumapp.org%2F",
+  );
+  assert.equal(okHarness.localStore.access, freshAccess);
+  assert.equal(okHarness.localStore.refresh, "fresh-refresh-jwt");
+
+  const signOutRes = await okHarness.sendRuntimeMessage({ type: "SIGN_OUT" });
+  assert.equal(signOutRes.ok, true);
+  assert.equal(logoutCalls.length, 1);
+  assert.equal(logoutCalls[0].refresh, "fresh-refresh-jwt");
+
+  // Error callback propagates exact message cleanly instead of crashing in tokenValidator.
+  const errHarness = loadBackgroundHarness({
+    fetchImpl: async () => createJsonResponse(false, 401, { detail: "Invalid refresh" }),
+    launchWebAuthFlowImpl: (_details, cb) => {
+      cb("https://dodmlbiplecabpodpggagoeaigpklgpf.chromiumapp.org/?error=InvalidOAuthState");
+    },
+  });
+  const errRes = await errHarness.sendRuntimeMessage({ type: "Need_Token" });
+  assert.equal(errRes.data, false);
+  assert.equal(errRes.error, "OAuth failed: InvalidOAuthState");
+});
+
+
+test("popup helper functions choose repo, switch tabs, format metadata, and merge history", () => {
+  assert.deepEqual(resolveTabState("overview"), {
+    activeTab: "overview",
+    showOverview: true,
+    showSubmissions: false,
+  });
+  assert.deepEqual(resolveTabState("submissions"), {
+    activeTab: "submissions",
+    showOverview: false,
+    showSubmissions: true,
+  });
+
   assert.deepEqual(
     chooseInitialRepo(["alice/one", "alice/two"], "alice/two", "alice/one"),
     { repo: "alice/two", source: "backend" },
@@ -617,17 +712,17 @@ test("popup helper functions choose repo, format metadata, and merge history", (
 
   const mergedBackend = mergeSubmissionDisplay(
     [
-      { submission_id: "200", status: "uploaded", updated_at: "2026-12-16T12:00:00Z", title: "Two Sum" },
-      { submission_id: "199", status: "uploaded", updated_at: "2026-12-16T11:00:00Z", title: "3Sum" },
+      { submission_id: "200", status: "uploaded", synced_at: "2026-12-16T12:00:00Z", title: "Two Sum" },
+      { submission_id: "199", status: "uploaded", synced_at: "2026-12-16T11:00:00Z", title: "3Sum" },
     ],
-    { submission_id: "199", status: "uploaded", updated_at: "2026-12-16T11:00:00Z", title: "3Sum" },
+    { submission_id: "199", status: "uploaded", synced_at: "2026-12-16T11:00:00Z", title: "3Sum" },
   );
   assert.equal(mergedBackend.latest.submission_id, "200");
   assert.equal(mergedBackend.history.length, 2);
 
   const mergedLocalFailure = mergeSubmissionDisplay(
-    [{ submission_id: "200", status: "uploaded", updated_at: "2026-12-16T11:00:00Z", title: "Two Sum" }],
-    { submission_id: "201", status: "failed", updated_at: "2026-12-16T12:05:00Z", title: "Valid Parentheses" },
+    [{ submission_id: "200", status: "uploaded", synced_at: "2026-12-16T11:00:00Z", title: "Two Sum" }],
+    { submission_id: "201", status: "failed", synced_at: "2026-12-16T12:05:00Z", title: "Valid Parentheses" },
   );
   assert.equal(mergedLocalFailure.latest.submission_id, "201");
   assert.equal(mergedLocalFailure.latest.status, "failed");

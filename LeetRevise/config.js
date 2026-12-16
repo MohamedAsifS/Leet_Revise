@@ -2,7 +2,7 @@
  * Explicit environment configuration for the LeetRevise extension.
  * Switch ENV between "development" (local FastAPI) and "production" (Cloudflare Tunnel + ECS).
  */
-export const ENV = "production";
+export const ENV = "development";
 
 export const CONFIG_BY_ENV = {
   development: {

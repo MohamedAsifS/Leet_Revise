@@ -256,10 +256,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       try {
         await initialTrigger();
         const result = await tokenValidator();
-        sendResponse({ data: result });
+        if (!result) {
+          sendResponse({ data: false, error: "Received invalid session token." });
+          return;
+        }
+        sendResponse({ data: true, error: null });
       } catch (err) {
         console.log("LeetRevise OAuth error:", err?.message || "OAuth failed");
-        sendResponse({ data: false });
+        sendResponse({ data: false, error: err?.message || "GitHub sign-in failed" });
       }
     }
     control();
@@ -292,6 +296,29 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.type === "SIGN_OUT") {
     async function control() {
       try {
+        // Step 1: Best-effort server-side refresh token revocation before clearing storage.
+        const { refresh } = await getToken();
+        if (refresh) {
+          const controller =
+            typeof AbortController !== "undefined" ? new AbortController() : null;
+          const timer = controller ? setTimeout(() => controller.abort(), 3000) : null;
+          try {
+            await fetch(`${API_BASE_URL}/accounts/logout/`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ refresh }),
+              ...(controller ? { signal: controller.signal } : {}),
+            });
+          } catch (_) {
+            // Local logout must succeed even if backend is temporarily unreachable.
+          } finally {
+            if (timer) {
+              clearTimeout(timer);
+            }
+          }
+        }
+
+        // Step 2: Clear local tokens, repo selection, display summary, and session IDs.
         if (chrome.storage?.local?.remove) {
           await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
         }
@@ -318,10 +345,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
  */
 async function initialTrigger() {
   return new Promise((resolve, reject) => {
-    // Step 1: Open FastAPI OAuth login endpoint in Chrome's web auth flow window.
+    // Step 1: Include this browser's exact chrome.identity redirect URL so unpacked
+    // Edge/Chrome installs and Web Store releases redirect back to the caller cleanly.
+    const redirectUri = chrome.identity?.getRedirectURL
+      ? chrome.identity.getRedirectURL()
+      : "";
+    const loginUrl = redirectUri
+      ? `${API_BASE_URL}/accounts/github/login/?redirect_uri=${encodeURIComponent(redirectUri)}`
+      : `${API_BASE_URL}/accounts/github/login/`;
+
     chrome.identity.launchWebAuthFlow(
       {
-        url: `${API_BASE_URL}/accounts/github/login/`,
+        url: loginUrl,
         interactive: true,
       },
       (url) => {
@@ -394,48 +429,12 @@ async function refreshToken(refresh) {
       body: JSON.stringify({ refresh }),
     });
     if (!response.ok) {
-      if (request.type === "SIGN_OUT") {
-    async function control() {
-      try {
-        if (chrome.storage?.local?.remove) {
-          await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
-        }
-        if (chrome.storage?.session?.remove) {
-          await chrome.storage.session.remove(["seenSubmissionIds"]);
-        }
-        sendResponse({ ok: true });
-      } catch (err) {
-        sendResponse({ ok: false, error: err?.message || "Failed to sign out" });
-      }
-    }
-    control();
-    return true;
-  }
-
-  return false;
+      return false;
     }
 
     const result = await response.json();
     if (!result.access || !result.refresh) {
-      if (request.type === "SIGN_OUT") {
-    async function control() {
-      try {
-        if (chrome.storage?.local?.remove) {
-          await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
-        }
-        if (chrome.storage?.session?.remove) {
-          await chrome.storage.session.remove(["seenSubmissionIds"]);
-        }
-        sendResponse({ ok: true });
-      } catch (err) {
-        sendResponse({ ok: false, error: err?.message || "Failed to sign out" });
-      }
-    }
-    control();
-    return true;
-  }
-
-  return false;
+      return false;
     }
 
     // Step 2: Persist the newly rotated access and refresh tokens.
@@ -446,25 +445,7 @@ async function refreshToken(refresh) {
     return true;
   } catch (err) {
     console.log("Error refreshing token:", err?.message || "Network error");
-    if (request.type === "SIGN_OUT") {
-    async function control() {
-      try {
-        if (chrome.storage?.local?.remove) {
-          await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
-        }
-        if (chrome.storage?.session?.remove) {
-          await chrome.storage.session.remove(["seenSubmissionIds"]);
-        }
-        sendResponse({ ok: true });
-      } catch (err) {
-        sendResponse({ ok: false, error: err?.message || "Failed to sign out" });
-      }
-    }
-    control();
-    return true;
-  }
-
-  return false;
+    return false;
   }
 }
 
@@ -478,25 +459,7 @@ async function tokenValidator() {
   // Step 1: Load access and refresh tokens from storage.
   const { access, refresh } = await getToken();
   if (!access || !refresh) {
-    if (request.type === "SIGN_OUT") {
-    async function control() {
-      try {
-        if (chrome.storage?.local?.remove) {
-          await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
-        }
-        if (chrome.storage?.session?.remove) {
-          await chrome.storage.session.remove(["seenSubmissionIds"]);
-        }
-        sendResponse({ ok: true });
-      } catch (err) {
-        sendResponse({ ok: false, error: err?.message || "Failed to sign out" });
-      }
-    }
-    control();
-    return true;
-  }
-
-  return false;
+    return false;
   }
 
   // Step 2: Decode JWT expiration and rotate via refreshToken() if expired.
@@ -509,25 +472,7 @@ async function tokenValidator() {
     return true;
   } catch (err) {
     console.log("Invalid access token:", err?.message || "Decode error");
-    if (request.type === "SIGN_OUT") {
-    async function control() {
-      try {
-        if (chrome.storage?.local?.remove) {
-          await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
-        }
-        if (chrome.storage?.session?.remove) {
-          await chrome.storage.session.remove(["seenSubmissionIds"]);
-        }
-        sendResponse({ ok: true });
-      } catch (err) {
-        sendResponse({ ok: false, error: err?.message || "Failed to sign out" });
-      }
-    }
-    control();
-    return true;
-  }
-
-  return false;
+    return false;
   }
 }
 

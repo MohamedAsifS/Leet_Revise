@@ -1,6 +1,35 @@
 import { API_BASE_URL, ENV } from "./config.js";
 
 
+export function resolveTabState(tabName) {
+  const activeTab = tabName === "submissions" ? "submissions" : "overview";
+  return {
+    activeTab,
+    showOverview: activeTab === "overview",
+    showSubmissions: activeTab === "submissions",
+  };
+}
+
+
+let storageWatcherAttached = false;
+
+
+function switchTab(tabName) {
+  const state = resolveTabState(tabName);
+  const overviewBtn = document.getElementById("tab-btn-overview");
+  const submissionsBtn = document.getElementById("tab-btn-submissions");
+  const overviewPanel = document.getElementById("tab-overview");
+  const submissionsPanel = document.getElementById("tab-submissions");
+
+  overviewBtn?.classList.toggle("is-active", state.showOverview);
+  submissionsBtn?.classList.toggle("is-active", state.showSubmissions);
+  overviewBtn?.setAttribute("aria-selected", String(state.showOverview));
+  submissionsBtn?.setAttribute("aria-selected", String(state.showSubmissions));
+  overviewPanel?.classList.toggle("hidden", !state.showOverview);
+  submissionsPanel?.classList.toggle("hidden", !state.showSubmissions);
+}
+
+
 /**
  * Choose which repository should be active in the popup dropdown and local storage.
  *
@@ -293,9 +322,14 @@ function renderSubmissionSections(state) {
   const historyEmpty = document.getElementById("history-empty");
   const historyList = document.getElementById("history-list");
   const historyCount = document.getElementById("history-count-pill");
+  const tabCount = document.getElementById("submissions-tab-count");
 
   historyList.textContent = "";
   historyCount.textContent = String(state.history.length);
+  if (tabCount) {
+    tabCount.textContent = String(state.history.length);
+    tabCount.classList.toggle("hidden", state.history.length === 0);
+  }
 
   if (state.history.length === 0) {
     historyEmpty.classList.remove("hidden");
@@ -470,6 +504,7 @@ async function loadRepoAndSubmissions(accessToken) {
 export async function initPopup() {
   const versionBadge = document.getElementById("version-badge");
   const envBadge = document.getElementById("env-badge");
+  const dashboardTabs = document.getElementById("dashboard-tabs");
   const signOutBtn = document.getElementById("sign-out-btn");
   const viewAuth = document.getElementById("view-auth");
   const viewDash = document.getElementById("view-dashboard");
@@ -481,7 +516,18 @@ export async function initPopup() {
   versionBadge.textContent = `v${manifestVersion}`;
   if (ENV !== "production") {
     envBadge.classList.remove("hidden");
-    envBadge.textContent = ENV.toUpperCase();
+    envBadge.textContent = ENV === "development" ? "DEV" : ENV.toUpperCase();
+  } else {
+    envBadge.classList.add("hidden");
+  }
+
+  if (!storageWatcherAttached && chrome.storage?.onChanged?.addListener) {
+    storageWatcherAttached = true;
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === "local" && (changes.access || changes.refresh)) {
+        initPopup().catch(() => {});
+      }
+    });
   }
 
   // Step 1: Check whether valid access/refresh JWTs exist via background.js.
@@ -490,14 +536,17 @@ export async function initPopup() {
   if (!tokenState?.status || !tokenState.access) {
     viewAuth.classList.remove("hidden");
     viewDash.classList.add("hidden");
+    dashboardTabs.classList.add("hidden");
     signOutBtn.classList.add("hidden");
+    signInBtn.disabled = false;
+    signInLabel.textContent = "Sign in with GitHub";
     mountLottieAsset(document.getElementById("cat-lottie"), "./assets/cat-character.json").catch(
       () => {}
     );
 
     signInBtn.onclick = async () => {
       signInBtn.disabled = true;
-      signInLabel.textContent = "Connecting GitHub...";
+      signInLabel.textContent = "Signing in...";
       authError.classList.add("hidden");
       const oauthRes = await sendRuntimeMessage({ type: "Need_Token" });
       if (oauthRes?.data) {
@@ -505,17 +554,25 @@ export async function initPopup() {
         return;
       }
       signInBtn.disabled = false;
-      signInLabel.textContent = "Sign In with GitHub";
-      authError.textContent = "GitHub sign-in was cancelled or failed. Please try again.";
+      signInLabel.textContent = "Sign in with GitHub";
+      authError.textContent = String(
+        oauthRes?.error || "GitHub sign-in was cancelled or failed. Please try again."
+      );
       authError.classList.remove("hidden");
     };
     return;
   }
 
-  // Step 2: Show authenticated Dashboard and attach repo/profile/history listeners.
+  // Step 2: Show authenticated Dashboard, wire top-bar tabs, and hydrate data.
   viewAuth.classList.add("hidden");
   viewDash.classList.remove("hidden");
+  dashboardTabs.classList.remove("hidden");
   signOutBtn.classList.remove("hidden");
+  signOutBtn.disabled = false;
+  switchTab("overview");
+
+  document.getElementById("tab-btn-overview").onclick = () => switchTab("overview");
+  document.getElementById("tab-btn-submissions").onclick = () => switchTab("submissions");
 
   mountLottieAsset(
     document.getElementById("plane-lottie"),
@@ -535,7 +592,7 @@ export async function initPopup() {
     await chrome.storage.local.set({ repo: chosenRepo });
     updateRepoLink(openRepoLink, chosenRepo);
     repoPill.className = "pill pill-neutral";
-    repoPill.textContent = "Saving...";
+    repoPill.textContent = "Saving";
 
     const saveRes = await fetchBackendJson("/repo/selected", tokenState.access, {
       method: "PUT",
@@ -545,11 +602,11 @@ export async function initPopup() {
     if (saveRes.ok) {
       repoPill.className = "pill pill-success";
       repoPill.textContent = "Saved";
-      repoHint.textContent = `Active target: ${chosenRepo}`;
+      repoHint.textContent = `Target: ${chosenRepo}`;
     } else {
       repoPill.className = "pill pill-warn";
-      repoPill.textContent = "Saved locally";
-      repoHint.textContent = "Saved in browser; cloud sync will retry later.";
+      repoPill.textContent = "Local only";
+      repoHint.textContent = "Saved locally; server sync will retry later.";
     }
   };
 
@@ -558,7 +615,14 @@ export async function initPopup() {
   };
 
   signOutBtn.onclick = async () => {
+    signOutBtn.disabled = true;
     await sendRuntimeMessage({ type: "SIGN_OUT" });
+    if (chrome.storage?.local?.remove) {
+      await chrome.storage.local.remove(["access", "refresh", "repo", "lastSubmission"]);
+    }
+    if (chrome.storage?.session?.remove) {
+      await chrome.storage.session.remove(["seenSubmissionIds"]);
+    }
     await initPopup();
   };
 
