@@ -458,10 +458,10 @@ test("interceptor hooks XMLHttpRequest /check/ PENDING then Accepted cleanly", a
 });
 
 
-test("config.js development target, anti-slop popup UI assets, and onInstalled attach", async () => {
-  assert.equal(ENV, "development");
-  assert.equal(API_BASE_URL, "http://localhost:8000");
-  assert.equal(resolveApiBaseUrl("production"), "https://leetreviseb.mohamedasifs.tech");
+test("config.js production target, anti-slop popup UI assets, and onInstalled attach", async () => {
+  assert.equal(ENV, "production");
+  assert.equal(API_BASE_URL, "https://leetreviseb.mohamedasifs.tech");
+  assert.equal(resolveApiBaseUrl("development"), "http://localhost:8000");
   assert.throws(() => resolveApiBaseUrl("staging"));
 
   for (const legacyFile of [
@@ -532,7 +532,7 @@ test("config.js development target, anti-slop popup UI assets, and onInstalled a
     payload: { submission_id: "2218539676", title: "Two Sum", lang: "python3", code: "x" },
   });
   assert.equal(res.ok, true);
-  assert.equal(postedUrls[0], "http://localhost:8000/datas");
+  assert.equal(postedUrls[0], "https://leetreviseb.mohamedasifs.tech/datas");
 });
 
 
@@ -643,7 +643,7 @@ test("background OAuth Need_Token passes getRedirectURL(), logs out, and surface
   assert.equal(loginRes.error, null);
   assert.equal(
     oauthUrls[0],
-    "http://localhost:8000/accounts/github/login/?redirect_uri=https%3A%2F%2Fdodmlbiplecabpodpggagoeaigpklgpf.chromiumapp.org%2F",
+    "https://leetreviseb.mohamedasifs.tech/accounts/github/login/?redirect_uri=https%3A%2F%2Fdodmlbiplecabpodpggagoeaigpklgpf.chromiumapp.org%2F",
   );
   assert.equal(okHarness.localStore.access, freshAccess);
   assert.equal(okHarness.localStore.refresh, "fresh-refresh-jwt");
