@@ -1,18 +1,85 @@
 // background.js
 const API_BASE_URL = "http://localhost:8000";
-let lastestData = false;
+const SUBMISSION_CHECK_PATTERN = /\/submissions\/detail\/(\d+)\/(?:v2\/)?check\//;
+const inFlightSubmissionIds = new Set();
 
 
 function decodeJwt(token) {
-  const base64Url = token.split('.')[1];
-  const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+  const base64Url = token.split(".")[1];
+  const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
   const jsonPayload = decodeURIComponent(
     atob(base64)
-      .split('')
-      .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
-      .join('')
+      .split("")
+      .map((c) => "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2))
+      .join("")
   );
   return JSON.parse(jsonPayload);
+}
+
+
+chrome.webRequest.onCompleted.addListener(
+  (details) => {
+    if (details.statusCode !== 200) {
+      return;
+    }
+
+    const match = details.url.match(SUBMISSION_CHECK_PATTERN);
+    if (!match) {
+      return;
+    }
+
+    const submissionId = Number(match[1]);
+    if (!Number.isInteger(submissionId) || inFlightSubmissionIds.has(submissionId)) {
+      return;
+    }
+
+    inFlightSubmissionIds.add(submissionId);
+    handleSubmissionCheck(submissionId).catch((err) => {
+      console.log("LeetRevise auto-sync error:", err);
+    });
+  },
+  { urls: ["https://leetcode.com/submissions/detail/*"] }
+);
+
+
+async function handleSubmissionCheck(submissionId) {
+  // Step 1: Deduplicate across repeated /v2/check/ polls and service worker restarts.
+  // Why: LeetCode polls /v2/check/ multiple times per submission; /datas only needs one call.
+  const stored = await chrome.storage.session.get(["seenSubmissionIds"]);
+  const seenIds = Array.isArray(stored.seenSubmissionIds) ? stored.seenSubmissionIds : [];
+  if (seenIds.includes(submissionId)) {
+    return;
+  }
+  seenIds.push(submissionId);
+  await chrome.storage.session.set({ seenSubmissionIds: seenIds.slice(-50) });
+
+  // Step 2: Ensure user is signed in and has a selected target GitHub repository.
+  const isAuthenticated = await tokenValidator();
+  if (!isAuthenticated) {
+    console.log("LeetRevise skipped sync: user is not signed in.");
+    return;
+  }
+
+  const repoPath = await get_path();
+  if (!repoPath) {
+    console.log("LeetRevise skipped sync: no GitHub repository selected.");
+    return;
+  }
+
+  // Step 3: Read LeetCode cookies and push the exact submission ID to FastAPI.
+  const leetCookie = await getcookies();
+  const csrf = await getCsrf();
+  const { access } = await getToken();
+  const result = await sendData(
+    leetCookie,
+    csrf,
+    true,
+    "datas",
+    repoPath,
+    access,
+    submissionId
+  );
+  console.log("LeetRevise sync result:", submissionId, result);
 }
 
 
@@ -22,48 +89,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       try {
         const leetCookie = await getcookies();
         const csrf = await getCsrf();
-        const data = await sendData(leetCookie, csrf, lastestData, "profile");
+        const data = await sendData(leetCookie, csrf, false, "profile");
         sendResponse(data);
       } catch (err) {
         console.log(err);
         sendResponse({ status: false, error: err?.message || "Failed to load profile" });
-      }
-    }
-    control();
-    return true;
-  }
-
-  if (request.type === "submit") {
-    lastestData = true;
-    async function control() {
-      try {
-        const isAuthenticated = await tokenValidator();
-        if (!isAuthenticated) {
-          sendResponse({ error: "Not signed in. Please reconnect GitHub." });
-          return;
-        }
-
-        const leetCookie = await getcookies();
-        const csrf = await getCsrf();
-        const repoPath = await get_path();
-        if (!repoPath) {
-          sendResponse({ error: "No GitHub repository selected." });
-          return;
-        }
-
-        const { access } = await getToken();
-        const data = await sendData(
-          leetCookie,
-          csrf,
-          lastestData,
-          "datas",
-          repoPath,
-          access
-        );
-        sendResponse(data);
-      } catch (err) {
-        console.log(err);
-        sendResponse({ error: err?.message || "Failed to sync submission." });
       }
     }
     control();
@@ -247,7 +277,15 @@ async function getCsrf() {
 }
 
 
-async function sendData(cookie, csrf, status, path, repo_path = null, access = null) {
+async function sendData(
+  cookie,
+  csrf,
+  status,
+  path,
+  repo_path = null,
+  access = null,
+  submission_id = null
+) {
   const headers = {
     "Content-Type": "application/json",
   };
@@ -255,15 +293,20 @@ async function sendData(cookie, csrf, status, path, repo_path = null, access = n
     headers.Authorization = `Bearer ${access}`;
   }
 
+  const payload = {
+    status_code: status,
+    cookies: cookie,
+    csrf_token: csrf,
+    repo_path,
+  };
+  if (submission_id !== null) {
+    payload.submission_id = submission_id;
+  }
+
   const response = await fetch(`${API_BASE_URL}/${path}`, {
     method: "POST",
     headers,
-    body: JSON.stringify({
-      status_code: status,
-      cookies: cookie,
-      csrf_token: csrf,
-      repo_path,
-    }),
+    body: JSON.stringify(payload),
   });
 
   const data = await response.json().catch(() => ({}));
